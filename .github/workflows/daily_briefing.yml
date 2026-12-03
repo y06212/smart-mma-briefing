@@ -58,8 +58,16 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
+      - name: 수집 여부 확인
+        id: collection-plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" != push ]] || ! python -c 'import json, sys; from pathlib import Path; sys.exit(not any(row.get("category") == "defense" for row in json.loads(Path("docs/data.json").read_text(encoding="utf-8"))["articles"]))'; then
+            echo "collect=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: 기사 수집 및 마지막 정상 자료 보호
-        if: github.event_name != 'push'
+        if: steps.collection-plan.outputs.collect == 'true'
         env:
           NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
@@ -74,9 +82,10 @@ jobs:
         id: publish-plan
         env:
           EVENT_NAME: ${{ github.event_name }}
+          COLLECT: ${{ steps.collection-plan.outputs.collect }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" != push ]] && ! git diff --quiet -- docs/data.json; then
+          if [[ "$COLLECT" == true ]] && ! git diff --quiet -- docs/data.json; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -- docs/data.json

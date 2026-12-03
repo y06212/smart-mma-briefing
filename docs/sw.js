@@ -1,7 +1,7 @@
 "use strict";
 
 const CACHE_PREFIX = "smart-mma-briefing-";
-const CACHE_NAME = CACHE_PREFIX + "v4";
+const CACHE_NAME = CACHE_PREFIX + "v5";
 const scope = new URL(self.registration.scope);
 const scoped = file => new URL(file, scope).href;
 const HOME = scoped("index.html");

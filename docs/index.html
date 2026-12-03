@@ -37,7 +37,7 @@
         <img class="taegeuk-logo" src="./emblem.png" alt="" width="38" height="38">
         <div>
           <h1 class="brand-title">스마트 병무 언론브리핑</h1>
-          <div class="brand-sub">전국 14개 지방병무청·병무지청 및 본청 언론 동향</div>
+          <div class="brand-sub">전국 14개 지방병무청·병무지청 및 본청의 언론 동향과 주요 국방 뉴스</div>
         </div>
       </div>
       <div class="a11y-tools" role="group" aria-label="글자 크기 조절">
@@ -59,6 +59,14 @@
   <section id="viewNews" role="tabpanel" aria-labelledby="btnTabNews">
     <div class="kpi-grid" id="kpiNews" aria-label="조회 기간 보도 현황"></div>
 
+    <div class="topic-bar">
+      <label for="topicSelect">보도 구분</label>
+      <select id="topicSelect">
+        <option value="ALL">전체 보도</option>
+        <option value="mma">병무·소속기관</option>
+        <option value="defense">국방</option>
+      </select>
+    </div>
     <details id="articleFilters" class="filter-box" open>
       <summary>기사 검색 및 조건 설정</summary>
       <div class="filter-grid">
@@ -81,7 +89,7 @@
         </div>
         <button type="button" class="urgent-btn" id="urgentBtn" aria-pressed="false">긴급 이슈만 보기</button>
       </div>
-      <div class="agency-mobile field">
+      <div id="agencyMobile" class="agency-mobile field">
         <label for="agencySelect">기사 볼 기관</label>
         <select id="agencySelect" disabled><option value="ALL">전체 기관</option></select>
       </div>
@@ -94,16 +102,26 @@
         <time id="todayDate" class="today-date"></time>
       </div>
       <div class="today-actions">
-        <p class="today-count" id="todayCount"></p>
+        <div class="briefing-range field">
+          <label for="briefingPeriod">브리핑 기간</label>
+          <select id="briefingPeriod">
+            <option value="previous">전날 포함</option>
+            <option value="today">당일 기사만</option>
+          </select>
+        </div>
         <div class="report-actions" role="group" aria-label="오늘 기사 전체를 공유하거나 저장">
           <button type="button" class="report-btn" id="copyBtn" disabled>오늘 브리핑 텍스트 복사</button>
           <button type="button" class="report-btn report-primary" id="hwpxBtn" disabled>HWPX 다운로드</button>
           <button type="button" class="report-btn" id="printBtn" disabled>오늘 기사 인쇄 / PDF</button>
         </div>
       </div>
+      <div class="briefing-selection">
+        <p class="today-count" id="todayCount" role="status"></p>
+        <button type="button" class="report-btn" id="clearPicks" hidden>기사 선택 해제</button>
+      </div>
       <p id="actionStatus" class="action-status today-status" role="status"></p>
       <ol id="headlineList" class="headline-list"></ol>
-      <p id="headlineEmpty" class="headline-empty" hidden>현재 검색 조건에 맞는 오늘 기사가 없습니다.</p>
+      <p id="headlineEmpty" class="headline-empty" hidden>이 브리핑 기간에 검색 조건과 맞는 기사가 없습니다.</p>
     </section>
 
     <div class="result-header">

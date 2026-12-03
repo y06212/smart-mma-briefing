@@ -79,11 +79,14 @@ function buildBriefingHwpx(template, briefing) {
     [8, briefing.subtitle, true],
     [0, "", true],
   ];
-  briefing.items.forEach(item => {
-    paragraphs.push([9, item.title, Boolean(item.summary)]);
-    if (item.summary) paragraphs.push([0, item.summary, false]);
-    paragraphs.push([0, "", false]);
-  });
+  for (const group of briefing.groups) {
+    paragraphs.push([9, `[${group.name}]`, true]);
+    for (const item of group.items) {
+      paragraphs.push([9, item.title, Boolean(item.summary)]);
+      if (item.summary) paragraphs.push([0, item.summary, false]);
+      paragraphs.push([0, "", false]);
+    }
+  }
 
   const body = paragraphs.map(([shape, text, keepNext], index) => {
     const properties = keepNext ? template.keepNext : 0;
