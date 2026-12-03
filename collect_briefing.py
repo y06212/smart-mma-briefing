@@ -9,24 +9,32 @@
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import email.utils
 import html
+import http.client
 import json
 import os
 import re
+import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-REQUEST_TIMEOUT = 15
+REQUEST_TIMEOUT = 8
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SmartMMABriefing/1.0"
-DEFAULT_HOURS = int(os.environ.get("HOURS_LOOKBACK", "168") or "168")
+DEFAULT_HOURS = 168
+KST = dt.timezone(dt.timedelta(hours=9))
+HQ = "병무청(본청·소속기관)"
 
 DEFAULT_URGENT_KEYWORDS = [
     "면탈", "오류", "지연", "불만", "사고", "논란", "항의",
@@ -47,19 +55,19 @@ AGENCIES: List[Dict[str, object]] = [
         "id": "gangwon_yeongdong",
         "name": "강원영동병무지청",
         "queries": ["강원영동병무지청", "강원영동 병무지청", "강원영동지청 병무"],
-        "aliases": ["강원영동병무지청", "강원영동 병무지청", "강원영동지청", "영동병무지청", "강원영동 지청"],
+        "aliases": ["강원영동병무지청", "강원영동지청", "영동병무지청", "강원영동병무청"],
     },
     {
         "id": "gyeonggi_north",
         "name": "경기북부병무지청",
         "queries": ["경기북부병무지청", "경기북부지청 병무"],
-        "aliases": ["경기북부병무지청", "경기북부지청"],
+        "aliases": ["경기북부병무지청", "경기북부지청", "경기북부병무청"],
     },
     {
         "id": "incheon",
         "name": "인천병무지청",
         "queries": ["인천병무지청"],
-        "aliases": ["인천병무지청", "인천지청 병무"],
+        "aliases": ["인천병무지청", "인천병무청"],
     },
     {
         "id": "seoul",
@@ -83,7 +91,7 @@ AGENCIES: List[Dict[str, object]] = [
         "id": "gyeongin",
         "name": "경인지방병무청",
         "queries": ["경인지방병무청", "경인병무청"],
-        "aliases": ["경인지방병무청", "경인병무청"],
+        "aliases": ["경인지방병무청", "경인병무청", "경기지방병무청"],
     },
     {
         "id": "gwangju_jeonnam",
@@ -129,7 +137,7 @@ AGENCIES: List[Dict[str, object]] = [
     },
     {
         "id": "hq",
-        "name": "병무청(본청·소속기관)",
+        "name": HQ,
         "queries": [
             "병무청",
             "병무청 (연합뉴스 OR 뉴시스 OR 뉴스1 OR KBS OR MBC OR SBS OR YTN)",
@@ -149,9 +157,72 @@ AGENCIES: List[Dict[str, object]] = [
     },
 ]
 
-TAG_REGEX = re.compile(r"<[^>]+>")
-WHITESPACE_REGEX = re.compile(r"\s+")
-NON_ALNUM_KO_REGEX = re.compile(r"[^0-9A-Za-z가-힣\s]")
+# 공백·가운뎃점 표기만 허용하여 다른 단어 사이를 넘어 일치시키지 않는다.
+AGENCY_SEPARATOR = r"[\s·ㆍᆞ・.\-]*"
+AGENCY_PATTERNS = [
+    (agency["name"], [
+        re.compile(r"(?<![\w])" + AGENCY_SEPARATOR.join(map(re.escape, alias)))
+        for alias in sorted({re.sub(r"[\s·ㆍ・.\-]", "", a) for a in agency["aliases"]})
+    ])
+    for agency in AGENCIES if agency["id"] != "hq"
+]
+
+PRESS_DOMAINS = {
+    "yna.co.kr": "연합뉴스", "newsis.com": "뉴시스", "news1.kr": "뉴스1",
+    "kbs.co.kr": "KBS", "imbc.com": "MBC", "mbc.co.kr": "MBC", "sbs.co.kr": "SBS",
+    "ytn.co.kr": "YTN", "jtbc.co.kr": "JTBC", "jtbcnews.co.kr": "JTBC", "mbn.co.kr": "MBN",
+    "ichannela.com": "채널A", "tvchosun.com": "TV조선", "chosun.com": "조선일보",
+    "joongang.co.kr": "중앙일보", "donga.com": "동아일보", "hani.co.kr": "한겨레",
+    "khan.co.kr": "경향신문", "hankookilbo.com": "한국일보", "seoul.co.kr": "서울신문",
+    "kmib.co.kr": "국민일보", "segye.com": "세계일보", "munhwa.com": "문화일보",
+    "mk.co.kr": "매일경제", "hankyung.com": "한국경제", "sedaily.com": "서울경제",
+    "mt.co.kr": "머니투데이", "asiae.co.kr": "아시아경제", "heraldcorp.com": "헤럴드경제",
+    "fnnews.com": "파이낸셜뉴스", "edaily.co.kr": "이데일리", "nocutnews.co.kr": "노컷뉴스",
+    "kookbang.dema.mil.kr": "국방일보", "korea.kr": "정책브리핑", "kwnews.co.kr": "강원일보",
+    "kado.net": "강원도민일보", "busan.com": "부산일보", "kookje.co.kr": "국제신문",
+    "imaeil.com": "매일신문", "yeongnam.com": "영남일보", "kwangju.co.kr": "광주일보",
+    "jnilbo.com": "전남일보", "daejonilbo.com": "대전일보", "joongdo.co.kr": "중도일보",
+    "ccdailynews.com": "충청일보", "jjan.kr": "전북일보", "domin.co.kr": "전북도민일보",
+    "knnews.co.kr": "경남신문", "gndomin.com": "경남도민일보", "jemin.com": "제민일보",
+    "ihalla.com": "한라일보",
+}
+UNKNOWN_PRESS = "언론사 미상"
+PORTALS = {"n.news.naver.com", "news.naver.com", "m.news.naver.com", "news.google.com"}
+PRESS_ALIASES = {name.casefold(): name for name in MAJOR_PRESS_KEYWORDS}
+PRESS_ALIASES.update({
+    "뉴스1코리아": "뉴스1", "연합뉴스 한민족센터": "연합뉴스", "서울pn": "서울신문",
+    "대한민국 정책브리핑": "정책브리핑",
+})
+for broadcaster in ("KBS", "MBC", "SBS", "YTN", "JTBC", "MBN", "채널A", "TV조선"):
+    for suffix in ("뉴스", " 뉴스"):
+        PRESS_ALIASES[(broadcaster + suffix).casefold()] = broadcaster
+
+SENSITIVE_QUERY_KEYS = {
+    "apikey", "clientid", "clientsecret", "token", "accesstoken", "refreshtoken",
+    "password", "passwd", "authorization", "credential", "signature", "sig", "sessionid",
+    "xncpapigwapikey", "xncpapigwapikeyid",
+}
+PRIVATE_TEXT = re.compile(
+    r"(?<!\d)\d{6}\s*[-–]\s*[1-8]\d{6}(?!\d)|"
+    r"(?<!\d)01[016789][ -]?\d{3,4}[ -]?\d{4}(?!\d)|"
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
+UNICODE_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+HOST_PATTERN = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?\Z")
+HEADLINE_PREFIX = re.compile(r"^\s*(?:\[(?:속보|종합|단독|현장|포토|영상)(?:\s*\d+보)?\]\s*)+")
+TOKEN_PATTERN = re.compile(r"[\w]+")
+NUMBER_PATTERN = re.compile(r"\d+(?:[.,]\d+)*\s*(?:명|건|일|개월|년|만원|원|%|세)?")
+OPPOSITE_HEADLINE_TERMS = (
+    ("무죄", "유죄"), ("허용", "금지"), ("재개", "중단"), ("가능", "불가"), ("도입", "폐지"),
+)
+URGENT_PATTERNS = {
+    keyword: re.compile(
+        r"(?:개인정보|정보|기밀|자료|병역|입영|검사|업무|전산|접수|훈련|복무|교통|안전)?"
+        + keyword + r"(?:은|는|이|가|을|를|도|의|에|로|과|와|으로|에서|까지|부터|되\w*|됐\w*|"
+        r"하\w*|해\w*|한|할|함|자|자들|건|율|률|자에|사건|사고|피해|혐의|범죄|업체|주의|여부|우려|사례|문제|행위|일|일정)?"
+    )
+    for keyword in DEFAULT_URGENT_KEYWORDS
+}
 
 
 @dataclass
@@ -165,268 +236,494 @@ class NewsArticle:
     source_channel: str
     related_press: List[str] = field(default_factory=list)
     urgent_hits: List[str] = field(default_factory=list)
+    alternate_links: Tuple[str, ...] = ()
 
     @property
     def press_display(self) -> str:
-        others = [p for p in self.related_press if p and p != self.press]
-        if not others:
-            return self.press or "언론사 미상"
-        return f"{self.press or '언론사 미상'} 외 {len(others)}곳"
+        count = len(self.related_press)
+        return f"{self.press} 외 {count}곳" if count else self.press
+
+
+def clean_html_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    # 출처가 삽입한 <b>는 단어 중간에도 올 수 있다.
+    value = re.sub(r"</?b\b[^>]*>", "", value, flags=re.I)
+    value = re.sub(r"<[^>]+>", " ", html.unescape(value))
+    return " ".join(UNICODE_CONTROLS.sub(" ", value).split())
+
+
+def public_text(value: object) -> str:
+    return PRIVATE_TEXT.sub("[가림]", clean_html_text(value))
+
+
+def safe_url(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 4096:
+        return ""
+    # 브라우저가 별도로 해석하는 제어문자, 역슬래시, 사용자정보를 허용하지 않는다.
+    if UNICODE_CONTROLS.search(value) or "\\" in value:
+        return ""
+    value = value.strip(" ")
+    if any(char.isspace() for char in value) or not re.match(r"https?://", value, re.I):
+        return ""
+    try:
+        url = urllib.parse.urlsplit(value)
+        host = (url.hostname or "").encode("idna").decode("ascii")
+        if not HOST_PATTERN.fullmatch(host) or url.username is not None or url.password is not None:
+            return ""
+        port = url.port
+        if port == 0 or url.netloc.endswith(":"):
+            return ""
+        for segment in re.split("[&;]", url.query):
+            raw_key, _, raw_value = segment.partition("=")
+            key = urllib.parse.unquote_plus(raw_key)
+            key = re.sub(r"[^a-z0-9]", "", key.lower())
+            if key in SENSITIVE_QUERY_KEYS or key.startswith(("xamz", "xgoog")):
+                return ""
+            if key == "key" and not re.fullmatch(r"[0-9]{1,20}", urllib.parse.unquote_plus(raw_value)):
+                return ""
+        if PRIVATE_TEXT.search(urllib.parse.unquote(value)):
+            return ""
+        return urllib.parse.urlunsplit((url.scheme, url.netloc, url.path, url.query, ""))
+    except (UnicodeError, ValueError):
+        return ""
+
+
+def url_host(link: str) -> str:
+    return (urllib.parse.urlsplit(link).hostname or "").lower().rstrip(".")
+
+
+def resolve_press(name: str, host: str = "") -> str:
+    name = " ".join(unicodedata.normalize("NFKC", name).split())
+    origin = (host or name).casefold().strip(".")
+    if origin in PORTALS:
+        origin = ""
+    while origin:
+        if origin in PRESS_DOMAINS:
+            return PRESS_DOMAINS[origin]
+        origin = origin.partition(".")[2]
+    if name.casefold() in PRESS_ALIASES:
+        return PRESS_ALIASES[name.casefold()]
+    if name:
+        return name.removeprefix("www.")
+    if host and host not in PORTALS:
+        return host.removeprefix("www.")
+    return UNKNOWN_PRESS
 
 
 def is_major_press(press: str) -> bool:
-    p = (press or "").strip()
-    return any(k in p for k in MAJOR_PRESS_KEYWORDS)
+    return resolve_press(press) in MAJOR_PRESS_KEYWORDS
 
 
-def clean_html_text(text: str) -> str:
-    if not text:
-        return ""
-    unescaped = html.unescape(text)
-    stripped = TAG_REGEX.sub(" ", unescaped)
-    return WHITESPACE_REGEX.sub(" ", stripped).strip()
-
-
-def parse_pub_date(date_str: str, tz_kst: dt.timezone) -> Optional[dt.datetime]:
-    if not date_str:
+def parse_pub_date(date_str: object, tz_kst: dt.timezone) -> Optional[dt.datetime]:
+    if not isinstance(date_str, str) or not date_str:
         return None
     try:
         parsed = email.utils.parsedate_to_datetime(date_str)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=tz_kst)
         return parsed.astimezone(tz_kst)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
-def classify_agency(title: str, summary: str, hint_agency: str = "병무청(본청·소속기관)") -> str:
-    haystack = f"{title} {summary}"
-    for agency in AGENCIES:
-        if agency["id"] == "hq":
-            continue
-        for alias in agency["aliases"]:
-            if str(alias) in haystack:
-                return str(agency["name"])
-    if hint_agency and hint_agency != "병무청(본청·소속기관)":
-        return hint_agency
-    return "병무청(본청·소속기관)"
+def classify_agency(title: str, summary: str) -> str:
+    for text in (title, summary):
+        text = unicodedata.normalize("NFKC", clean_html_text(text))
+        matches = [name for name, aliases in AGENCY_PATTERNS if any(p.search(text) for p in aliases)]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            return HQ
+    # 검색어는 수집 범위를 넓히는 용도다. 제목·요약에서 확인되는 명칭만 분류에 사용한다.
+    return HQ
 
 
-def title_tokens(title: str) -> set:
-    normalized = NON_ALNUM_KO_REGEX.sub(" ", title.lower())
-    return {w for w in normalized.split() if len(w) >= 2}
+def detect_urgent_keywords(title: str, summary: str) -> List[str]:
+    text = unicodedata.normalize("NFKC", clean_html_text(f"{title} {summary}"))
+    tokens = TOKEN_PATTERN.findall(text)
+    # '사고방식', '논란이론'처럼 별개 단어에 들어 있는 일치는 잡지 않는다.
+    return [keyword for keyword, pattern in URGENT_PATTERNS.items()
+            if any(pattern.fullmatch(token) for token in tokens)]
 
 
-def is_similar_title(title_a: str, title_b: str, threshold: float = 0.58) -> bool:
-    ta = title_tokens(title_a)
-    tb = title_tokens(title_b)
-    if not ta or not tb:
-        return title_a.strip() == title_b.strip()
-    inter = len(ta & tb)
-    union = len(ta | tb)
-    return (inter / union) >= threshold
+def canonical_url(link: str) -> str:
+    link = safe_url(link)
+    if not link:
+        return ""
+    url = urllib.parse.urlsplit(link)
+    host = url_host(link)
+    port = "" if url.port in (None, 80 if url.scheme == "http" else 443) else f":{url.port}"
+    query = []
+    for part in url.query.split("&"):
+        key = urllib.parse.unquote_plus(part.partition("=")[0]).lower()
+        tracking = key.startswith("utm_") or key in {"fbclid", "gclid", "dclid", "msclkid"}
+        google_locale = host == "news.google.com" and key in {"oc", "ceid", "hl", "gl"}
+        if part and not (tracking or google_locale):
+            query.append(part)
+    return f"{host}{port}{url.path or '/'}" + (f"?{'&'.join(query)}" if query else "")
+
+
+def headline_tokens(title: str) -> Tuple[str, ...]:
+    normalized = unicodedata.normalize("NFKC", title).casefold()
+    return tuple(TOKEN_PATTERN.findall(HEADLINE_PREFIX.sub("", normalized)))
+
+
+def is_similar_title(title_a: str, title_b: str) -> bool:
+    tokens_a, tokens_b = headline_tokens(title_a), headline_tokens(title_b)
+    if not tokens_a or not tokens_b:
+        return False
+    if tokens_a == tokens_b:
+        return len(tokens_a) >= 3 and sum(map(len, tokens_a)) >= 10
+    numbers_a = NUMBER_PATTERN.findall(unicodedata.normalize("NFKC", title_a))
+    numbers_b = NUMBER_PATTERN.findall(unicodedata.normalize("NFKC", title_b))
+    if {"".join(n.split()) for n in numbers_a} != {"".join(n.split()) for n in numbers_b}:
+        return False
+    tail_a, tail_b = " ".join(tokens_a), " ".join(tokens_b)
+    if any((a in tail_a and b in tail_b) or (b in tail_a and a in tail_b) for a, b in OPPOSITE_HEADLINE_TERMS):
+        return False
+    set_a, set_b = set(tokens_a), set(tokens_b)
+    common = set_a & set_b
+    return len(common) >= 5 and len(common) / len(set_a | set_b) >= 0.75
+
+
+def representative_key(article: NewsArticle) -> tuple:
+    host = url_host(article.link)
+    return (
+        is_major_press(article.press), article.press != UNKNOWN_PRESS,
+        host not in PORTALS, article.published_at, bool(article.summary),
+        article.link, article.title, article.press, article.summary, article.source_channel,
+    )
+
+
+def merge_articles(first: NewsArticle, second: NewsArticle) -> NewsArticle:
+    presses = {p for p in (first.press, second.press, *first.related_press, *second.related_press)
+               if p and p not in (first.press, UNKNOWN_PRESS)}
+    hits = set(first.urgent_hits or detect_urgent_keywords(first.title, first.summary))
+    hits.update(second.urgent_hits or detect_urgent_keywords(second.title, second.summary))
+    agency = first.agency
+    if agency == HQ or (second.agency != HQ and second.agency != first.agency):
+        agency = classify_agency(first.title, second.title + " " + first.summary + " " + second.summary)
+    links = tuple(sorted({second.link, *first.alternate_links, *second.alternate_links} - {first.link, ""}))
+    return replace(
+        first, agency=agency, related_press=sorted(presses), alternate_links=links,
+        summary=max((first.summary, second.summary), key=len),
+        urgent_hits=[kw for kw in DEFAULT_URGENT_KEYWORDS if kw in hits],
+    )
+
+
+def article_links(article: NewsArticle) -> set:
+    return {key for link in (article.link, *article.alternate_links) if (key := canonical_url(link))}
 
 
 def deduplicate_articles(articles: Sequence[NewsArticle]) -> List[NewsArticle]:
-    sorted_items = sorted(
-        articles,
-        key=lambda a: (1 if is_major_press(a.press) else 0, a.published_at),
-        reverse=True,
+    ordered = sorted(
+        (replace(article, press=resolve_press(article.press), related_press=sorted({
+            p for press in article.related_press
+            if (p := resolve_press(press)) not in (resolve_press(article.press), UNKNOWN_PRESS)
+        })) for article in articles),
+        key=representative_key, reverse=True,
     )
+    # 먼저 동일 URL 및 같은 네이버 기사에 딸린 원문 링크를 묶는다.
+    groups: Dict[int, NewsArticle] = {}
+    link_groups: Dict[str, int] = {}
+    for index, article in enumerate(ordered):
+        keys = article_links(article)
+        matches = sorted({link_groups[key] for key in keys if key in link_groups})
+        if matches:
+            group_id = matches[0]
+            for other_id in matches[1:]:
+                groups[group_id] = merge_articles(groups[group_id], groups.pop(other_id))
+            article = merge_articles(groups[group_id], article)
+            keys = article_links(article)
+        else:
+            group_id = index
+        groups[group_id] = article
+        for key in keys:
+            link_groups[key] = group_id
+
+    # 다른 URL의 유사 제목은 같은 기관과 가까운 보도 시각에서만 비교한다.
     result: List[NewsArticle] = []
-    seen_links = set()
-    for art in sorted_items:
-        if art.link and art.link in seen_links:
-            continue
-        merged = False
-        for existing in result:
-            if existing.agency == art.agency and is_similar_title(existing.title, art.title):
-                if art.press and art.press != existing.press and art.press not in existing.related_press:
-                    existing.related_press.append(art.press)
-                if len(art.summary) > len(existing.summary):
-                    existing.summary = art.summary
-                merged = True
+    for article in sorted(groups.values(), key=representative_key, reverse=True):
+        for index, existing in enumerate(result):
+            same_agency = existing.agency == article.agency
+            one_unclassified = HQ in (existing.agency, article.agency)
+            same_headline = headline_tokens(existing.title) == headline_tokens(article.title)
+            if (same_agency or (one_unclassified and same_headline)) and (
+                abs(existing.published_at - article.published_at) <= dt.timedelta(hours=36)
+            ) and is_similar_title(existing.title, article.title):
+                result[index] = merge_articles(existing, article)
                 break
-        if not merged:
-            if art.link:
-                seen_links.add(art.link)
-            result.append(art)
+        else:
+            result.append(article)
     return result
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def http_get(url: str, headers: Optional[Dict[str, str]] = None) -> bytes:
-    req_headers = {"User-Agent": USER_AGENT}
-    if headers:
-        req_headers.update(headers)
-    last_exc: Optional[Exception] = None
-    for attempt in range(2):
-        time.sleep(0.8 if attempt > 0 else 0.15)
+    req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
+    opener = urllib.request.build_opener(NoRedirect())
+    for attempt in range(3):
         try:
-            req = urllib.request.Request(url, headers=req_headers)
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-                return resp.read()
+            request = urllib.request.Request(url, headers=req_headers)
+            with opener.open(request, timeout=REQUEST_TIMEOUT) as response:
+                data = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(data) > MAX_RESPONSE_BYTES:
+                raise ValueError("응답 크기 제한 초과")
+            if not data.strip():
+                raise urllib.error.URLError("빈 응답")
+            return data
         except urllib.error.HTTPError as exc:
-            last_exc = exc
-            if exc.code not in (429, 500, 502, 503, 504):
+            if attempt == 2 or exc.code not in {408, 429, 500, 502, 503, 504}:
                 raise
-        except (urllib.error.URLError, TimeoutError) as exc:
-            last_exc = exc
-    if last_exc:
-        raise last_exc
-    raise RuntimeError("네트워크 요청 실패")
+        except (OSError, http.client.HTTPException):
+            if attempt == 2:
+                raise
+        time.sleep(0.5 * 2 ** attempt)
+    raise AssertionError("요청 재시도 종료")
 
 
-def fetch_google_rss(query: str, agency_name: str, cutoff: dt.datetime, tz_kst: dt.timezone) -> List[NewsArticle]:
-    encoded = urllib.parse.quote_plus(query)
-    url = f"https://news.google.com/rss/search?q={encoded}&hl=ko&gl=KR&ceid=KR:ko"
-    raw = http_get(url)
-    root = ET.fromstring(raw)
-    items: List[NewsArticle] = []
-    for item in root.findall("./channel/item"):
-        raw_title = clean_html_text(item.findtext("title", ""))
-        link = (item.findtext("link", "") or "").strip()
-        pub_dt = parse_pub_date(item.findtext("pubDate", ""), tz_kst)
-        if not raw_title or not pub_dt or pub_dt < cutoff:
+def fetch_google_rss(query: str, cutoff: dt.datetime, now: dt.datetime) -> List[NewsArticle]:
+    params = urllib.parse.urlencode({"q": query, "hl": "ko", "gl": "KR", "ceid": "KR:ko"})
+    root = ET.fromstring(http_get(f"https://news.google.com/rss/search?{params}"))
+    channel = root.find("channel")
+    if root.tag != "rss" or channel is None:
+        raise ValueError("RSS 형식 오류")
+    items = []
+    for item in channel.findall("item"):
+        raw_title = public_text(item.findtext("title", ""))
+        link = safe_url(item.findtext("link", ""))
+        pub_dt = parse_pub_date(item.findtext("pubDate", ""), KST)
+        if not raw_title or not link or not pub_dt or not cutoff <= pub_dt <= now:
             continue
-        press = clean_html_text(item.findtext("source", ""))
-        if press.startswith(("http://", "https://")):
-            press = urllib.parse.urlparse(press).netloc.replace("www.", "") or press
+        source = item.find("source")
+        source_name = public_text(source.text) if source is not None else ""
+        source_url = safe_url(source.get("url")) if source is not None else ""
         title = raw_title
-        if not press and " - " in raw_title:
-            parts = raw_title.rsplit(" - ", 1)
-            title, press = parts[0].strip(), parts[1].strip()
-        elif press and raw_title.endswith(f" - {press}"):
-            title = raw_title[: -(len(press) + 3)].strip()
-        summary = clean_html_text(item.findtext("description", ""))
-        if summary == raw_title or summary.startswith(title):
-            summary = ""
-        detected_agency = classify_agency(title, summary, agency_name)
-        items.append(
-            NewsArticle(
-                title=title,
-                link=link,
-                press=press or "언론사 미상",
-                published_at=pub_dt,
-                summary=summary,
-                agency=detected_agency,
-                source_channel="구글 뉴스 RSS",
-            )
-        )
+        if source_name and title.endswith(f" - {source_name}"):
+            title = title[: -(len(source_name) + 3)].strip()
+        elif not source_name and " - " in title:
+            title, source_name = title.rsplit(" - ", 1)
+        if not title:
+            continue
+        summary = public_text(item.findtext("description", ""))
+        if summary.startswith(raw_title) or summary == title:
+            summary = summary.removeprefix(raw_title).removeprefix(title).strip(" -")
+            if summary == source_name:
+                summary = ""
+        items.append(NewsArticle(
+            title, link, resolve_press(source_name, url_host(source_url) or url_host(link)),
+            pub_dt, summary, classify_agency(title, summary), "구글 뉴스 RSS",
+        ))
     return items
 
 
 def fetch_naver_api(
-    query: str,
-    agency_name: str,
-    cutoff: dt.datetime,
-    tz_kst: dt.timezone,
-    client_id: str,
-    client_secret: str,
+    query: str, cutoff: dt.datetime, now: dt.datetime, client_id: str, client_secret: str,
 ) -> List[NewsArticle]:
-    encoded = urllib.parse.quote(query)
-    url = (
-        f"https://naverapihub.apigw.ntruss.com/search/v1/news"
-        f"?query={encoded}&display=30&start=1&sort=date&format=json"
-    )
-    headers = {
-        "X-NCP-APIGW-API-KEY-ID": client_id,
-        "X-NCP-APIGW-API-KEY": client_secret,
-    }
-    raw = http_get(url, headers=headers)
-    data = json.loads(raw.decode("utf-8"))
-    items: List[NewsArticle] = []
-    for entry in data.get("items", []):
-        title = clean_html_text(entry.get("title", ""))
-        summary = clean_html_text(entry.get("description", ""))
-        link = (entry.get("originallink") or entry.get("link") or "").strip()
-        pub_dt = parse_pub_date(entry.get("pubDate", ""), tz_kst)
-        if not title or not pub_dt or pub_dt < cutoff:
+    params = urllib.parse.urlencode({"query": query, "display": 30, "start": 1, "sort": "date", "format": "json"})
+    headers = {"X-NCP-APIGW-API-KEY-ID": client_id, "X-NCP-APIGW-API-KEY": client_secret}
+    data = json.loads(http_get(f"https://naverapihub.apigw.ntruss.com/search/v1/news?{params}", headers))
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ValueError("뉴스 검색 응답 형식 오류")
+    items = []
+    for entry in data["items"]:
+        if not isinstance(entry, dict):
             continue
-        domain = urllib.parse.urlparse(link).netloc.replace("www.", "")
-        detected_agency = classify_agency(title, summary, agency_name)
-        items.append(
-            NewsArticle(
-                title=title,
-                link=link,
-                press=domain or "네이버 뉴스",
-                published_at=pub_dt,
-                summary=summary,
-                agency=detected_agency,
-                source_channel="NAVER API HUB",
-            )
-        )
+        title = public_text(entry.get("title"))
+        summary = public_text(entry.get("description"))
+        original = safe_url(entry.get("originallink"))
+        portal = safe_url(entry.get("link"))
+        link = original or portal
+        pub_dt = parse_pub_date(entry.get("pubDate"), KST)
+        if not title or not link or not pub_dt or not cutoff <= pub_dt <= now:
+            continue
+        items.append(NewsArticle(
+            title, link, resolve_press("", url_host(link)), pub_dt, summary,
+            classify_agency(title, summary), "NAVER API HUB",
+            alternate_links=(portal,) if portal and portal != link else (),
+        ))
     return items
 
 
-def collect_and_write(output_path: Path, hours_lookback: int = DEFAULT_HOURS) -> Dict[str, object]:
-    tz_kst = dt.timezone(dt.timedelta(hours=9))
-    now_kst = dt.datetime.now(tz_kst)
-    cutoff = now_kst - dt.timedelta(hours=hours_lookback)
-
-    naver_id = os.environ.get("NAVER_CLIENT_ID", "").strip()
-    naver_secret = os.environ.get("NAVER_CLIENT_SECRET", "").strip()
-    use_naver = bool(naver_id and naver_secret)
-
-    collected: List[NewsArticle] = []
-    errors: List[str] = []
-    days = max(1, (hours_lookback + 23) // 24)
-
-    for agency in AGENCIES:
-        agency_name = str(agency["name"])
-        for q in agency["queries"]:
-            query = str(q)
-            try:
-                collected.extend(fetch_google_rss(query, agency_name, cutoff, tz_kst))
-                if agency_name == "병무청(본청·소속기관)" and query == "병무청":
-                    collected.extend(fetch_google_rss(f"{query} when:{days}d", agency_name, cutoff, tz_kst))
-            except Exception as exc:
-                errors.append(f"[구글 RSS] {agency_name}({query}): {exc}")
-            if use_naver:
-                try:
-                    collected.extend(fetch_naver_api(query, agency_name, cutoff, tz_kst, naver_id, naver_secret))
-                except Exception as exc:
-                    errors.append(f"[네이버 API] {agency_name}({query}): {exc}")
-
-    deduped = deduplicate_articles(collected)
-    for art in deduped:
-        haystack = f"{art.title} {art.summary}"
-        art.urgent_hits = [kw for kw in DEFAULT_URGENT_KEYWORDS if kw in haystack]
-
-    payload = {
-        "generated_at": now_kst.isoformat(),
-        "generated_str": now_kst.strftime("%Y-%m-%d %H:%M"),
-        "hours_lookback": hours_lookback,
-        "agencies": [str(a["name"]) for a in AGENCIES],
-        "urgent_keywords": DEFAULT_URGENT_KEYWORDS,
-        "articles": [
-            {
-                "title": art.title,
-                "link": art.link,
-                "press": art.press,
-                "press_display": art.press_display,
-                "related_press": art.related_press,
-                "published_at": art.published_at.isoformat(),
-                "published_str": art.published_str if hasattr(art, "published_str") else art.published_at.strftime("%Y-%m-%d %H:%M"),
-                "date_key": art.published_at.strftime("%Y-%m-%d"),
-                "summary": art.summary,
-                "agency": art.agency,
-                "source_channel": art.source_channel,
-                "urgent_hits": art.urgent_hits,
-                "is_major": is_major_press(art.press),
-            }
-            for art in deduped
-        ],
-        "error_count": len(errors),
+def serialize_article(article: NewsArticle) -> dict:
+    return {
+        "title": article.title,
+        "link": article.link,
+        "press": article.press,
+        "press_display": article.press_display,
+        "related_press": article.related_press,
+        "published_at": article.published_at.isoformat(),
+        "published_str": article.published_at.strftime("%Y-%m-%d %H:%M"),
+        "date_key": article.published_at.strftime("%Y-%m-%d"),
+        "summary": article.summary,
+        "agency": article.agency,
+        "source_channel": article.source_channel,
+        "urgent_hits": article.urgent_hits or detect_urgent_keywords(article.title, article.summary),
+        "is_major": is_major_press(article.press),
     }
 
+
+def read_previous(path: Path, cutoff: dt.datetime, now: dt.datetime) -> List[NewsArticle]:
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return []
+    rows = previous.get("articles") if isinstance(previous, dict) else None
+    if not isinstance(rows, list):
+        return []
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            published = dt.datetime.fromisoformat(row["published_at"])
+            published = (published if published.tzinfo else published.replace(tzinfo=KST)).astimezone(KST)
+        except (KeyError, TypeError, ValueError):
+            continue
+        link = safe_url(row.get("link"))
+        title = public_text(row.get("title"))
+        if not link or not title or not cutoff <= published <= now:
+            continue
+        summary = public_text(row.get("summary"))
+        presses = row.get("related_press")
+        items.append(NewsArticle(
+            title, link, resolve_press(public_text(row.get("press")), url_host(link)),
+            published, summary, classify_agency(title, summary), public_text(row.get("source_channel")),
+            related_press=[public_text(p) for p in presses] if isinstance(presses, list) else [],
+        ))
+    return items
+
+
+def contains_credential(text: str, credentials: Sequence[str]) -> bool:
+    return any(secret and (secret in text or secret in urllib.parse.unquote(text) or
+                           json.dumps(secret, ensure_ascii=False)[1:-1] in text)
+               for secret in credentials)
+
+
+def naver_credentials() -> Tuple[str, str]:
+    return os.environ.get("NAVER_CLIENT_ID", "").strip(), os.environ.get("NAVER_CLIENT_SECRET", "").strip()
+
+
+def check_existing_credentials(output_path: Path, credentials: Sequence[str]) -> None:
+    try:
+        previous_text = output_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, UnicodeError):
+        previous_text = ""
+    if contains_credential(previous_text, credentials):
+        raise SystemExit("기존 공개 파일에서 인증정보 일치 항목을 발견해 갱신을 중단했습니다.")
+
+
+def write_snapshot(output_path: Path, payload: dict) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if not deduped and errors and output_path.exists():
-        return payload
-    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", prefix=".data-",
+                                         dir=output_path.parent, delete=False) as temp:
+            temp_path = Path(temp.name)
+            json.dump(payload, temp, ensure_ascii=False, indent=2)
+            temp.write("\n")
+        temp_path.replace(output_path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def check_public_files(output_path: Path, credentials: Sequence[str], *, redact: bool = False) -> None:
+    try:
+        snapshot = json.loads(output_path.read_text(encoding="utf-8"))
+        agencies = snapshot.get("agencies") if isinstance(snapshot, dict) else None
+        articles = snapshot.get("articles") if isinstance(snapshot, dict) else None
+        if not isinstance(agencies, list) or not agencies or not isinstance(articles, list) or not articles:
+            raise ValueError("빈 브리핑")
+        dt.datetime.fromisoformat(snapshot["generated_at"])
+        for row in articles:
+            if not isinstance(row.get("title"), str) or not row["title"].strip() or not safe_url(row.get("link")):
+                raise ValueError("기사 필수 항목 오류")
+            dt.datetime.fromisoformat(row["published_at"])
+    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        raise SystemExit("배포 가능한 브리핑 파일이 없습니다.") from None
+
+    for file in output_path.parent.rglob("*"):
+        if file.is_file() and file.suffix.lower() in {".html", ".js", ".css", ".json", ".webmanifest", ".svg"}:
+            check_existing_credentials(file, credentials)
+
+    if redact:
+        contact_count = 0
+        for row in articles:
+            for key in ("title", "summary", "press", "press_display"):
+                if isinstance(row.get(key), str):
+                    row[key], count = PRIVATE_TEXT.subn("[가림]", row[key])
+                    contact_count += count
+        if contact_count:
+            write_snapshot(output_path, snapshot)
+
+
+def collect_and_write(output_path: Path, hours_lookback: int = DEFAULT_HOURS) -> Optional[dict]:
+    now = dt.datetime.now(KST)
+    cutoff = now - dt.timedelta(hours=hours_lookback)
+    credentials = naver_credentials()
+    check_existing_credentials(output_path, credentials)
+
+    days = max(1, (hours_lookback + 23) // 24)
+    queries = list(dict.fromkeys(q for agency in AGENCIES for q in agency["queries"]))
+    jobs = [(fetch_google_rss, f"{q} when:{days}d", ()) for q in queries]
+    if all(credentials):
+        jobs.extend((fetch_naver_api, q, credentials) for q in queries)
+
+    collected = []
+    errors = 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        requests = [pool.submit(fetch, query, cutoff, now, *args) for fetch, query, args in jobs]
+        for request in requests:
+            try:
+                collected.extend(request.result())
+            except (OSError, ValueError, ET.ParseError, http.client.HTTPException):
+                # 응답 본문, URL·헤더, 예외 문자열을 운영 로그에 남기지 않는다.
+                errors += 1
+
+    def safe_to_publish(article: NewsArticle) -> bool:
+        return not contains_credential(json.dumps(serialize_article(article), ensure_ascii=False), credentials)
+
+    filtered = [article for article in collected if safe_to_publish(article)]
+    if not filtered:
+        print(f"새 유효 기사가 없어 기존 자료를 유지했습니다. 수집 실패 요청 {errors}건")
+        return None
+
+    deduped = deduplicate_articles([*filtered, *read_previous(output_path, cutoff, now)])
+    payload = {
+        "generated_at": now.isoformat(),
+        "generated_str": now.strftime("%Y-%m-%d %H:%M"),
+        "hours_lookback": hours_lookback,
+        "agencies": [agency["name"] for agency in AGENCIES],
+        "urgent_keywords": DEFAULT_URGENT_KEYWORDS,
+        "articles": [serialize_article(article) for article in deduped if safe_to_publish(article)],
+        "error_count": errors,
+    }
+    if not payload["articles"]:
+        return None
+
+    write_snapshot(output_path, payload)
+    print(f"브리핑 {len(payload['articles'])}건 저장. 수집 실패 요청 {errors}건")
     return payload
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="공개 기사 수집 및 브리핑 자료 갱신")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-publish", action="store_true", help="기존 공개 파일을 점검하고 수집은 생략")
+    mode.add_argument("--prepare-publish", action="store_true", help="공개 파일 점검 및 기사 내 연락처 가림")
+    args = parser.parse_args()
     out = Path(__file__).resolve().parent / "docs" / "data.json"
-    res = collect_and_write(out)
-    print(f"완료: 총 {len(res['articles'])}건 저장 ({out})")
+    if args.check_publish or args.prepare_publish:
+        check_public_files(out, naver_credentials(), redact=args.prepare_publish)
+        raise SystemExit(0)
+    try:
+        hours = int(os.environ.get("HOURS_LOOKBACK", str(DEFAULT_HOURS)))
+    except ValueError:
+        hours = DEFAULT_HOURS
+    collect_and_write(out, max(24, min(168, hours)))

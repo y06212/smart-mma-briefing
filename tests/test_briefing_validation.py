@@ -1,0 +1,297 @@
+import contextlib
+import datetime as dt
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+import urllib.error
+
+import collect_briefing as briefing
+
+
+class AgencyTests(unittest.TestCase):
+    def test_all_fourteen_official_names(self):
+        names = [
+            "강원영동병무지청", "경기북부병무지청", "인천병무지청", "서울지방병무청",
+            "부산·울산지방병무청", "대구·경북지방병무청", "경인지방병무청", "광주·전남지방병무청",
+            "대전·충남지방병무청", "강원지방병무청", "충북지방병무청", "전북지방병무청",
+            "경남지방병무청", "제주지방병무청",
+        ]
+        self.assertEqual(14, len(briefing.AGENCIES) - 1)
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(name, briefing.classify_agency(f"{name}은 새 일정을 발표했다", ""))
+
+    def test_confusable_regions_and_news_markup(self):
+        variants = {
+            "강원·영동 병무지청": "강원영동병무지청",
+            "강원<b>지방</b> 병무청": "강원지방병무청",
+            "경기-북부 병무지청": "경기북부병무지청",
+            "경인 지방병무청": "경인지방병무청",
+            "인천 병무청": "인천병무지청",
+            "대구ㆍ경북 지방병무청": "대구·경북지방병무청",
+        }
+        for title, agency in variants.items():
+            with self.subTest(title=title):
+                self.assertEqual(agency, briefing.classify_agency(title, ""))
+
+    def test_title_wins_over_summary_and_ambiguous_titles_stay_general(self):
+        self.assertEqual("강원지방병무청", briefing.classify_agency(
+            "강원지방병무청 발표", "강원영동병무지청에서도 공고가 나왔다."))
+        self.assertEqual(briefing.HQ, briefing.classify_agency(
+            "경기북부지청·경인지방병무청 합동 행사", "경기북부병무지청 발표"))
+        self.assertEqual("경기북부병무지청", briefing.classify_agency(
+            "병무 상담 시작", "(경기북부병무지청) 상담 개시"))
+        self.assertEqual(briefing.HQ, briefing.classify_agency(
+            "경기 북부에서 병역 안내, 강원에서는 상담", "남서울병무청연구소"))
+
+    def test_headquarters_and_affiliates(self):
+        for name in ["병무청", "중앙병역판정검사소", "사회복무연수센터", "대체역심사위원회"]:
+            self.assertEqual(briefing.HQ, briefing.classify_agency(f"{name} 발표", ""))
+
+
+class UrlTests(unittest.TestCase):
+    def test_accepts_public_http_https_and_article_ids(self):
+        for url, expected in [
+            ("https://www.example.com/news?id=317#paragraph", "https://www.example.com/news?id=317"),
+            (" http://example.com/news/기사 ", "http://example.com/news/기사"),
+            ("HTTPS://언론.example/news", "https://언론.example/news"),
+            ("https://www.example.com/news?key=20261203001234567", "https://www.example.com/news?key=20261203001234567"),
+        ]:
+            with self.subTest(url=url):
+                self.assertEqual(expected, briefing.safe_url(url))
+
+    def test_rejects_ineligible_schemes_and_malformed_authorities(self):
+        for url in (
+            None, 1, "", "//example.com", "ftp://example.com/news", "javascript:example",
+            "data:text/plain,example", "file:///example", "https:///example.com",
+            "https://name:secret@example.com/", "https://@example.com/", "https://example.com:0/",
+            "https://example.com:/", "https://example.com:99999/", "https://example.com\\@other.example/",
+            "https://example.com\n/path", "https://example.com/path with space", "https://127.0.0.1/a",
+            "https://[::1]/a", "https://localhost/a", "https://%65xample.com/a",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual("", briefing.safe_url(url))
+
+    def test_rejects_authentication_parameters_and_contact_values(self):
+        for url in (
+            "https://example.com/?client_secret=fictional",
+            "https://example.com/?api%5Fkey=fictional",
+            "https://example.com/?id=7;access_token=fictional",
+            "https://example.com/?X-Amz-Signature=fictional",
+            "https://example.com/?key=fictional",
+            "https://example.com/?email=writer%40example.com",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual("", briefing.safe_url(url))
+        self.assertEqual("https://example.com/?id=123&offset=1", briefing.safe_url("https://example.com/?id=123&offset=1"))
+
+    def test_canonical_url_preserves_article_identifiers(self):
+        a = "http://example.com:80/view?id=17&utm_source=test"
+        b = "https://example.com/view?id=17#summary"
+        self.assertEqual(briefing.canonical_url(a), briefing.canonical_url(b))
+        self.assertNotEqual(briefing.canonical_url(a), briefing.canonical_url("https://example.com/view?id=18"))
+        self.assertNotEqual(briefing.canonical_url(a), briefing.canonical_url("https://example.com/view?id=17&hl=ja"))
+        self.assertEqual("news.google.com/rss/articles/A", briefing.canonical_url(
+            "https://news.google.com/rss/articles/A?oc=5&hl=ko"))
+
+
+class ArticleTests(unittest.TestCase):
+    title = "강원영동병무지청 청년 대상 병역진로설계 상담 일정 안내"
+    agency = "강원영동병무지청"
+
+    def article(self, press, link, hours=0, title=None, agency=None, **kwargs):
+        published = dt.datetime(2026, 12, 3, 8, tzinfo=briefing.KST) + dt.timedelta(hours=hours)
+        return briefing.NewsArticle(
+            title or self.title, link, press, published, kwargs.pop("summary", ""),
+            agency or self.agency, "테스트 자료", **kwargs,
+        )
+
+    def test_major_publisher_resolves_domains_aliases_and_subdomains(self):
+        for source in ("연합뉴스", "www.yna.co.kr", "KBS 뉴스", "news.kbs.co.kr", "서울Pn", "www.hankyung.com"):
+            with self.subTest(source=source):
+                self.assertTrue(briefing.is_major_press(source))
+        for source in ("지역연합뉴스", "yna.co.kr.example.com", "KBS 새 소식", "미상", "gukjenews.com"):
+            with self.subTest(source=source):
+                self.assertFalse(briefing.is_major_press(source))
+
+    def test_major_representative_wins_and_press_names_are_not_double_counted(self):
+        local = self.article("지역신문", "https://local.example/10", hours=2, summary="이 기사는 자료 유출로 조사를 받았다")
+        google = self.article("연합뉴스", "https://news.google.com/rss/articles/opaque", hours=1)
+        naver = self.article("www.yna.co.kr", "https://www.yna.co.kr/view/123", hours=1)
+        result = briefing.deduplicate_articles([local, google, naver])
+        self.assertEqual(1, len(result))
+        representative = result[0]
+        self.assertEqual(naver.link, representative.link)
+        self.assertEqual("연합뉴스 외 1곳", representative.press_display)
+        self.assertEqual(["지역신문"], representative.related_press)
+        self.assertEqual(local.summary, representative.summary)
+        self.assertEqual(["유출"], representative.urgent_hits)
+        self.assertEqual([], naver.related_press)
+        self.assertEqual(result, briefing.deduplicate_articles([naver, local, google]))
+
+    def test_union_of_exact_url_variants_and_alternate_portal_links(self):
+        direct = "https://news1.kr/123"
+        portal = "https://n.news.naver.com/mnews/article/001/1"
+        source = self.article("뉴스1", direct, alternate_links=(portal,))
+        alias = self.article("언론사 미상", portal, title="표기가 전혀 다른 제목")
+        tracker = self.article("지역매체", direct + "?utm_source=rss", title="포털 제목 변경")
+        result = briefing.deduplicate_articles([alias, source, tracker])
+        self.assertEqual(1, len(result))
+        self.assertEqual(direct, result[0].link)
+        self.assertEqual(["지역매체"], result[0].related_press)
+
+    def test_similar_rewording_but_distinct_numbers_offices_or_dates_stay_separate(self):
+        one = self.article("지역방송", "https://one.example/a", title=self.title + " 예정")
+        two = self.article("KBS", "https://kbs.co.kr/b", title=self.title + " 공개")
+        self.assertEqual(1, len(briefing.deduplicate_articles([one, two])))
+        self.assertFalse(briefing.is_similar_title(self.title + " 재개", self.title + " 중단"))
+        for candidate in (
+            self.article("KBS", "https://kbs.co.kr/b", hours=48),
+            self.article("KBS", "https://kbs.co.kr/b", agency="강원지방병무청"),
+            self.article("KBS", "https://kbs.co.kr/b", title=self.title + " 30명"),
+        ):
+            self.assertEqual(2, len(briefing.deduplicate_articles([one, candidate])))
+
+    def test_urgent_keyword_detection_and_false_positives(self):
+        self.assertEqual(["지연", "논란", "유출"], briefing.detect_urgent_keywords(
+            "<b>입영지연</b>으로 논란이 커져", "개인정보유출 의심. 지연 재발."))
+        self.assertEqual([], briefing.detect_urgent_keywords("사고방식을 높이는 수업", "면탈리아 체험"))
+        self.assertEqual(["사고", "사칭"], briefing.detect_urgent_keywords("사칭한 업체", "훈련사고로 조사"))
+
+
+class FetchTests(unittest.TestCase):
+    now = dt.datetime(2026, 12, 3, 18, tzinfo=briefing.KST)
+    cutoff = now - dt.timedelta(hours=24)
+    datestring = "Thu, 03 Dec 2026 04:00:00 GMT"
+
+    def test_naver_uses_hub_headers_and_falls_back_to_safe_portal_url(self):
+        items = [
+            {"title": "<b>강원 영동 병무지청</b> 발표", "description": "공지",
+             "originallink": "https://www.yna.co.kr/article/1", "link": "https://n.news.naver.com/article/001/7", "pubDate": self.datestring},
+            {"title": "병무청 자료", "originallink": "file:///discard", "link": "https://n.news.naver.com/article/001/8",
+             "pubDate": self.datestring},
+            {"title": "불완전한 자료", "link": None, "pubDate": self.datestring},
+        ]
+        with patch.object(briefing, "http_get", return_value=json.dumps({"items": items}).encode()) as get:
+            articles = briefing.fetch_naver_api("병무청", self.cutoff, self.now, "dummy-id", "dummy-secret")
+        self.assertIn("https://naverapihub.apigw.ntruss.com/search/v1/news?", get.call_args.args[0])
+        self.assertNotIn("dummy", get.call_args.args[0])
+        self.assertEqual("dummy-secret", get.call_args.args[1]["X-NCP-APIGW-API-KEY"])
+        self.assertEqual(2, len(articles))
+        self.assertEqual("연합뉴스", articles[0].press)
+        self.assertEqual("강원영동병무지청", articles[0].agency)
+        self.assertEqual(("https://n.news.naver.com/article/001/7",), articles[0].alternate_links)
+        self.assertEqual("https://n.news.naver.com/article/001/8", articles[1].link)
+
+    def test_google_uses_source_metadata_and_keeps_distinct_summary(self):
+        raw = f"""<rss><channel><item><title>경기북부병무지청 발표 - KBS 뉴스</title>
+        <source url="https://news.kbs.co.kr">KBS 뉴스</source>
+        <link>https://news.google.com/rss/articles/test</link><pubDate>{self.datestring}</pubDate>
+        <description>경기북부병무지청 발표 - KBS 뉴스 별도 해설 문장.</description>
+        </item></channel></rss>"""
+        with patch.object(briefing, "http_get", return_value=raw.encode()):
+            article, = briefing.fetch_google_rss("병무청", self.cutoff, self.now)
+        self.assertEqual("경기북부병무지청 발표", article.title)
+        self.assertEqual("KBS", article.press)
+        self.assertEqual("별도 해설 문장.", article.summary)
+
+    def test_temporary_http_error_and_empty_response_are_retried(self):
+        error = urllib.error.HTTPError("https://example.com", 503, "temporary", {}, None)
+        empty, success = MagicMock(), MagicMock()
+        empty.__enter__.return_value.read.return_value = b"  "
+        success.__enter__.return_value.read.return_value = b"ok"
+        with patch.object(briefing.urllib.request, "build_opener") as build, patch.object(briefing.time, "sleep"):
+            build.return_value.open.side_effect = [error, empty, success]
+            self.assertEqual(b"ok", briefing.http_get("https://example.com"))
+            self.assertEqual(3, build.return_value.open.call_count)
+
+    def test_redirect_is_refused_and_not_retried(self):
+        with patch.object(briefing.urllib.request, "build_opener") as build:
+            build.return_value.open.side_effect = urllib.error.HTTPError("https://example.com", 302, "temporary", {}, None)
+            with self.assertRaises(urllib.error.HTTPError):
+                briefing.http_get("https://example.com")
+            self.assertEqual(1, build.return_value.open.call_count)
+            self.assertIsInstance(build.call_args.args[0], briefing.NoRedirect)
+        self.assertIsNone(briefing.NoRedirect().redirect_request(None, None, 302, "", {}, "https://other.example"))
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "data.json"
+        self.output = io.StringIO()
+        self.article = briefing.NewsArticle(
+            "강원지방병무청 상담 안내", "https://www.example.com/1", "지역신문",
+            dt.datetime.now(briefing.KST) - dt.timedelta(minutes=30),
+            "기존 정상 자료", "강원지방병무청", "구글 뉴스 RSS",
+        )
+        self.original = json.dumps({"articles": [briefing.serialize_article(self.article)]}, ensure_ascii=False)
+        self.path.write_text(self.original, encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, {"NAVER_CLIENT_ID": "", "NAVER_CLIENT_SECRET": ""}))
+        self.enterContext(patch.object(briefing, "AGENCIES", [
+            {"name": briefing.HQ, "queries": ["정상", "오류"]},
+        ]))
+        self.enterContext(contextlib.redirect_stdout(self.output))
+
+    def test_total_failure_or_empty_result_preserves_previous_bytes(self):
+        for effect in (TimeoutError("should not be logged"), http.client.IncompleteRead(b""), ValueError(), [[], []]):
+            with self.subTest(effect=type(effect).__name__), patch.object(briefing, "fetch_google_rss", side_effect=effect):
+                self.assertIsNone(briefing.collect_and_write(self.path))
+                self.assertEqual(self.original, self.path.read_text(encoding="utf-8"))
+        self.assertNotIn("should not be logged", self.output.getvalue())
+
+    def test_partial_failure_keeps_recent_articles_and_reports_only_count(self):
+        fresh = briefing.replace(
+            self.article, title="경기북부병무지청 검사업무 개시", link="https://www.example.com/2",
+            agency="경기북부병무지청", summary="보도 문의 writer@example.com",
+        )
+        fresh = briefing.replace(fresh, summary=briefing.public_text(fresh.summary))
+        with patch.object(briefing, "fetch_google_rss", side_effect=[[fresh], OSError("hidden diagnostics")]):
+            result = briefing.collect_and_write(self.path)
+        self.assertEqual(1, result["error_count"])
+        self.assertEqual(2, len(result["articles"]))
+        self.assertNotIn("writer@example.com", self.path.read_text(encoding="utf-8"))
+        self.assertNotIn("hidden diagnostics", self.output.getvalue())
+        self.assertEqual([self.path], list(self.path.parent.iterdir()))
+
+    def test_echoed_credentials_never_reach_file_or_log(self):
+        secret = "fictional-secret-778899"
+        echoed = briefing.replace(self.article, summary=f"Echo: {secret}")
+        with patch.dict(os.environ, {"NAVER_CLIENT_ID": "dummy-id", "NAVER_CLIENT_SECRET": secret}), \
+                patch.object(briefing, "fetch_google_rss", return_value=[echoed]), \
+                patch.object(briefing, "fetch_naver_api", side_effect=OSError(secret)):
+            self.assertIsNone(briefing.collect_and_write(self.path))
+        self.assertNotIn(secret, self.output.getvalue() + self.path.read_text(encoding="utf-8"))
+
+    def test_failed_atomic_replace_keeps_previous_file_and_cleans_temporary_file(self):
+        with patch.object(briefing, "fetch_google_rss", return_value=[self.article]), \
+                patch.object(Path, "replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                briefing.collect_and_write(self.path)
+        self.assertEqual(self.original, self.path.read_text(encoding="utf-8"))
+        self.assertEqual([self.path], list(self.path.parent.iterdir()))
+
+    def test_publish_check_blocks_invalid_snapshot_and_known_credentials_in_script(self):
+        with self.assertRaises(SystemExit):
+            briefing.check_public_files(self.path, ())
+        snapshot = json.loads(self.original)
+        snapshot.update(agencies=[briefing.HQ], generated_at=dt.datetime.now(briefing.KST).isoformat())
+        snapshot["articles"][0]["summary"] = "문의 writer@example.com"
+        self.path.write_text(json.dumps(snapshot), encoding="utf-8")
+        briefing.check_public_files(self.path, (), redact=True)
+        self.assertEqual("문의 [가림]", json.loads(self.path.read_text(encoding="utf-8"))["articles"][0]["summary"])
+        secret = "mock-secret-for-publishing-check"
+        self.path.with_name("app.js").write_text(f"const example = '{secret}';", encoding="utf-8")
+        with self.assertRaises(SystemExit) as error:
+            briefing.check_public_files(self.path, (secret,))
+        self.assertNotIn(secret, str(error.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
