@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="태극 심볼">
+  <rect width="128" height="128" rx="28" fill="#FFFFFF" stroke="#D8DCE5" stroke-width="4"/>
+  <g transform="translate(64,64)">
+    <circle r="40" fill="#0047A0"/>
+    <path d="M -40 0 A 40 40 0 0 1 40 0 A 20 20 0 0 1 0 0 A 20 20 0 0 0 -40 0 Z" fill="#CD2E3A"/>
+  </g>
+</svg>
