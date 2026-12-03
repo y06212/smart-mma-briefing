@@ -420,6 +420,8 @@ def collect_and_write(output_path: Path, hours_lookback: int = DEFAULT_HOURS) ->
     }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if not deduped and errors and output_path.exists():
+        return payload
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return payload
 

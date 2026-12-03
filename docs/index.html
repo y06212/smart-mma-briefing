@@ -4,6 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#246BEB">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="병무브리핑">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
 <title>스마트 병무 언론브리핑</title>
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" href="./emblem.png" type="image/png">
@@ -212,6 +216,41 @@
     color: var(--muted); font-size: 0.8rem; padding: 20px 16px;
   }
   .footer-inner { max-width: 1120px; margin: 0 auto; }
+  .exec-summary {
+    background: var(--surface); border: 1px solid #C5D9FA; border-left: 4px solid var(--primary);
+    border-radius: 10px; padding: 15px 18px; margin-bottom: 14px;
+  }
+  .exec-head {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    margin-bottom: 10px; flex-wrap: wrap;
+  }
+  .exec-title { font-size: 0.96rem; font-weight: 700; color: var(--navy); margin: 0; }
+  .exec-list { margin: 0; padding-left: 18px; font-size: 0.88rem; color: var(--text); }
+  .exec-list li { margin-bottom: 5px; }
+  .exec-list li:last-child { margin-bottom: 0; }
+  .exec-urgent { color: var(--danger); font-weight: 700; }
+  .topic-tag {
+    display: inline-block; padding: 1px 8px; margin-right: 4px; border-radius: 12px;
+    background: var(--primary-soft); color: var(--primary-dark); font-size: 0.78rem; font-weight: 700;
+  }
+  .action-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .act-btn {
+    min-height: 38px; padding: 0 14px; border-radius: 6px;
+    border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+    font-size: 0.84rem; font-weight: 700; cursor: pointer;
+  }
+  .act-btn:hover { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
+  .toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+    background: #1E2124; color: #FFFFFF; padding: 10px 18px; border-radius: 8px;
+    font-size: 0.86rem; font-weight: 600; z-index: 99; box-shadow: 0 4px 14px rgba(0,0,0,0.2);
+  }
+  @media print {
+    .skip-link, .a11y-tools, .nav-tabs, .filter-box, .action-strip, .toast { display: none !important; }
+    body { background: #FFFFFF; }
+    .site-header { position: static; border-bottom: 2px solid #246BEB; }
+    .article-card, .stat-card, .kpi-card { break-inside: avoid; }
+  }
   .hidden { display: none; }
 </style>
 </head>
@@ -222,7 +261,7 @@
   <div class="masthead-inner">
     <div class="masthead-left">
       <img class="taegeuk-mini" src="./emblem.png" alt="정부상징 태극 문양">
-      <span>병무 행정 업무지원 시범 서비스 · 전국 지방청 언론 동향 모니터링</span>
+      <span>병무 행정 업무지원 서비스 · 전국 지방청 언론 동향 모니터링</span>
     </div>
     <span id="metaLine">데이터 불러오는 중...</span>
   </div>
@@ -282,6 +321,12 @@
   </section>
 
   <section id="viewNews">
+    <section class="exec-summary" id="execSummary" aria-label="오늘의 핵심 브리핑 요약"></section>
+    <div class="action-strip" role="group" aria-label="브리핑 내보내기 및 공유">
+      <button type="button" class="act-btn" onclick="copyBriefingText()">브리핑 요약 복사</button>
+      <button type="button" class="act-btn" onclick="downloadCsv()">엑셀(CSV) 다운로드</button>
+      <button type="button" class="act-btn" onclick="window.print()">보고서 인쇄 / PDF</button>
+    </div>
     <div class="result-meta" id="resultMeta"></div>
     <div id="articleList"></div>
   </section>
@@ -327,6 +372,72 @@ function escapeHtml(str) {
   }[s]));
 }
 
+function safeUrl(url) {
+  const s = String(url || "").trim();
+  return /^https?:\/\//i.test(s) ? s : "#";
+}
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+}
+
+function csvSafeCell(val) {
+  let s = String(val || "");
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+function downloadCsv() {
+  const items = window.__lastArticles || [];
+  if (!items.length) { showToast("다운로드할 기사가 없습니다."); return; }
+  const header = ["기관 구분", "긴급 키워드", "언론사", "보도 시각", "기사 제목", "요약", "원문 링크"];
+  const rows = [header.map(csvSafeCell).join(",")];
+  items.forEach(a => {
+    rows.push([
+      a.agency,
+      (a.urgent_hits || []).join(", "),
+      a.press_display,
+      a.published_str,
+      a.title,
+      a.summary,
+      safeUrl(a.link)
+    ].map(csvSafeCell).join(","));
+  });
+  const blob = new Blob(["\uFEFF" + rows.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  a.download = `스마트_병무_언론브리핑_${stamp}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  showToast(`엑셀(CSV) ${items.length}건을 저장했습니다.`);
+}
+
+function copyBriefingText() {
+  const items = window.__lastArticles || [];
+  if (!items.length) { showToast("복사할 기사가 없습니다."); return; }
+  const gen = (state.data && state.data.generated_str) || "";
+  const lines = [`[스마트 병무 언론브리핑] ${gen} (총 ${items.length}건)`];
+  items.slice(0, 30).forEach((a, i) => {
+    const urg = a.urgent_hits && a.urgent_hits.length ? `[긴급:${a.urgent_hits.join(",")}] ` : "";
+    lines.push(`${i + 1}. [${a.agency}] ${urg}${a.title} (${a.press_display})`);
+    lines.push(`   ${safeUrl(a.link)}`);
+  });
+  const text = lines.join("\n");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast("브리핑 요약이 클립보드에 복사되었습니다."));
+  } else {
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); document.body.removeChild(ta);
+    showToast("브리핑 요약이 복사되었습니다.");
+  }
+}
+
 function switchTab(tab) {
   state.tab = tab;
   document.getElementById("viewNews").classList.toggle("hidden", tab !== "news");
@@ -359,6 +470,99 @@ function orderedAgencies() {
   if (list.includes("병무청(본청·소속기관)") && !res.includes("병무청(본청·소속기관)")) res.push("병무청(본청·소속기관)");
   list.forEach(a => { if (!res.includes(a)) res.push(a); });
   return res;
+}
+
+
+const TOPIC_DICT = [
+  ["병역판정검사", ["병역판정검사", "신체검사", "판정검사", "검사장"]],
+  ["사회복무요원", ["사회복무요원", "사회복무", "복무기관"]],
+  ["현역병·모집병", ["현역병", "모집병", "입영", "동반입대", "상근예비역"]],
+  ["채용·인사", ["채용", "합격자", "임기제", "공고", "모집"]],
+  ["병역면탈·단속", ["면탈", "기피", "단속", "수사", "적발", "포렌식"]],
+  ["병역진로·홍보", ["진로설계", "설명회", "병역명문가", "캠페인", "청렴", "모니터단"]],
+  ["제도·디지털", ["디지털", "플랫폼", "개정", "병역법", "휴무", "점검"]]
+];
+
+function renderExecSummary(baseList, finalArticles) {
+  const box = document.getElementById("execSummary");
+  if (!baseList.length) {
+    window.__execSummaryText = "";
+    box.innerHTML = `<div class="exec-head"><h2 class="exec-title">핵심 요약 정리</h2></div><p style="margin:0;font-size:0.86rem;color:var(--muted);">선택한 기간 내 수집된 기사가 없어 요약을 표시할 수 없습니다.</p>`;
+    return;
+  }
+  const targetList = state.selectedAgency === "ALL" ? baseList : finalArticles;
+  const scopeName = state.selectedAgency === "ALL" ? "전국 병무청" : state.selectedAgency;
+  const agSet = new Set(targetList.map(a => a.agency));
+  const pinnedCnt = baseList.filter(a => a.agency === state.pinned).length;
+  const urgentList = targetList.filter(a => a.urgent_hits && a.urgent_hits.length);
+
+  // Topic counts
+  const topicCounts = TOPIC_DICT.map(([label, kws]) => {
+    const cnt = targetList.filter(a => {
+      const txt = `${a.title} ${a.summary}`;
+      return kws.some(k => txt.includes(k));
+    }).length;
+    return [label, cnt];
+  }).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]).slice(0, 3);
+
+  // Most widely covered (most related_press)
+  const spreadSorted = [...targetList]
+    .filter(a => a.related_press && a.related_press.length > 0)
+    .sort((a, b) => (b.related_press.length) - (a.related_press.length));
+  const topSpread = spreadSorted[0] || targetList[0];
+
+  const bulletsHtml = [];
+  const bulletsText = [];
+
+  const line1 = `${scopeName} 기준 최근 ${state.hours}시간 동안 ${agSet.size}개 기관에서 총 ${targetList.length}건이 보도되었습니다` +
+    (state.selectedAgency === "ALL" ? ` (${state.pinned} ${pinnedCnt}건 포함).` : ".");
+  bulletsHtml.push(`<li>${escapeHtml(line1)}</li>`);
+  bulletsText.push(`- ${line1}`);
+
+  if (topicCounts.length) {
+    const tagsHtml = topicCounts.map(([l, c]) => `<span class="topic-tag">${escapeHtml(l)} ${c}건</span>`).join("");
+    bulletsHtml.push(`<li><strong>주요 화제 분야:</strong> ${tagsHtml}</li>`);
+    bulletsText.push(`- 주요 화제: ${topicCounts.map(([l, c]) => `${l}(${c}건)`).join(", ")}`);
+  }
+
+  if (urgentList.length) {
+    const uFirst = urgentList[0];
+    bulletsHtml.push(`<li><span class="exec-urgent">긴급 확인 필요 (${urgentList.length}건):</span> [${escapeHtml(uFirst.agency)}] ${escapeHtml(uFirst.title)} (${escapeHtml(uFirst.press_display)})</li>`);
+    bulletsText.push(`- [긴급 확인 ${urgentList.length}건] [${uFirst.agency}] ${uFirst.title} (${uFirst.press_display})`);
+  } else {
+    bulletsHtml.push(`<li><strong>긴급 이슈:</strong> 주요 주의 키워드(면탈·오류·중단 등)가 탐지된 보도가 없습니다.</li>`);
+    bulletsText.push(`- 긴급 이슈: 특이 사항 없음`);
+  }
+
+  if (topSpread) {
+    const label = topSpread.related_press && topSpread.related_press.length > 0 ? "최다 확산 보도" : "최신 대표 보도";
+    bulletsHtml.push(`<li><strong>${label}:</strong> [${escapeHtml(topSpread.agency)}] ${escapeHtml(topSpread.title)} (${escapeHtml(topSpread.press_display)})</li>`);
+    bulletsText.push(`- ${label}: [${topSpread.agency}] ${topSpread.title} (${topSpread.press_display})`);
+  }
+
+  const gen = (state.data && state.data.generated_str) || "";
+  window.__execSummaryText = `[스마트 병무 언론브리핑 핵심 요약] ${gen}\n` + bulletsText.join("\n");
+
+  box.innerHTML = `
+    <div class="exec-head">
+      <h2 class="exec-title">핵심 요약 정리 (${escapeHtml(scopeName)} · 최근 ${state.hours}시간)</h2>
+      <button type="button" class="act-btn" style="min-height:32px;padding:0 10px;font-size:0.78rem;" onclick="copyExecSummaryOnly()">요약만 복사</button>
+    </div>
+    <ul class="exec-list">${bulletsHtml.join("")}</ul>
+  `;
+}
+
+function copyExecSummaryOnly() {
+  const txt = window.__execSummaryText || "";
+  if (!txt) { showToast("복사할 요약 내용이 없습니다."); return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => showToast("핵심 요약 4줄이 복사되었습니다."));
+  } else {
+    const ta = document.createElement("textarea");
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); document.body.removeChild(ta);
+    showToast("핵심 요약이 복사되었습니다.");
+  }
 }
 
 function render() {
@@ -416,6 +620,8 @@ function render() {
   document.getElementById("resultMeta").innerHTML =
     `<span>표시 기사 총 <strong>${finalArticles.length}건</strong></span><span>기사 제목 클릭 시 원문 이동</span>`;
 
+  window.__lastArticles = finalArticles;
+  renderExecSummary(baseList, finalArticles);
   const listEl = document.getElementById("articleList");
   if (!finalArticles.length) {
     listEl.innerHTML = `<div class="empty-state">선택한 조건에 해당하는 기사가 없습니다. 조회 기간을 넓히거나 검색어를 비워 주세요.</div>`;
@@ -432,7 +638,7 @@ function render() {
             <span class="press-txt">${escapeHtml(a.press_display)}</span>
             <span class="date-txt">${escapeHtml(a.published_str)}</span>
           </div>
-          <a class="art-link" href="${escapeHtml(a.link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.title)}</a>
+          <a class="art-link" href="${escapeHtml(safeUrl(a.link))}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.title)}</a>
           ${a.summary ? `<p class="art-summary">${escapeHtml(a.summary)}</p>` : ""}
           ${others.length ? `<div class="art-also">함께 보도한 언론사: ${escapeHtml(others.slice(0, 6).join(", "))}</div>` : ""}
         </article>
@@ -516,5 +722,6 @@ async function init() {
 }
 init();
 </script>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 </body>
 </html>
