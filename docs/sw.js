@@ -1,7 +1,7 @@
 "use strict";
 
 const CACHE_PREFIX = "smart-mma-briefing-";
-const CACHE_NAME = CACHE_PREFIX + "v3";
+const CACHE_NAME = CACHE_PREFIX + "v4";
 const scope = new URL(self.registration.scope);
 const scoped = file => new URL(file, scope).href;
 const HOME = scoped("index.html");
@@ -9,6 +9,8 @@ const DATA = scoped("data.json");
 const assets = new Map([
   [scoped("style.css"), "text/css"],
   [scoped("app.js"), /(?:javascript|ecmascript)/i],
+  [scoped("hwpx.js"), /(?:javascript|ecmascript)/i],
+  [scoped("hwpx-template.json"), "application/json"],
   [scoped("manifest.webmanifest"), /(?:manifest\+json|application\/json)/i],
   [scoped("emblem.png"), "image/png"],
   [scoped("apple-touch-icon.png"), "image/png"],
