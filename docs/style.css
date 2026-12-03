@@ -62,14 +62,22 @@ body {
 .brand-sub { word-break: keep-all; font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
 
 /* 글자 크기 조절 (접근성) */
-.a11y-tools { display: flex; align-items: center; gap: 4px; }
+.a11y-tools { display: flex; align-items: center; flex-wrap: wrap; }
 .a11y-label { font-size: 0.78rem; color: var(--muted); margin-right: 4px; }
 .zoom-btn {
-  min-width: 44px; min-height: 44px; padding: 0 8px;
-  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px;
-  color: var(--text); font-size: 0.82rem; font-weight: 700; cursor: pointer;
+  display: grid; place-items: center; position: relative; isolation: isolate;
+  width: 44px; height: 44px; padding: 0; border: 0; background: transparent;
+  color: var(--text); font-size: clamp(12px, .78rem, 14px); font-weight: 700; cursor: pointer;
 }
-.zoom-btn:hover { background: var(--primary-soft); border-color: var(--primary-dark); color: var(--primary-dark); }
+.zoom-btn::before {
+  content: ""; position: absolute; inset: 6px 5px; z-index: -1;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 5px;
+  pointer-events: none;
+}
+.zoom-btn:hover, .zoom-btn[aria-pressed="true"] { color: var(--navy); }
+.zoom-btn:hover::before, .zoom-btn[aria-pressed="true"]::before {
+  background: var(--primary-soft); border-color: var(--navy);
+}
 
 /* 표준 밑줄 탭 */
 .nav-tabs {
@@ -201,8 +209,6 @@ select, input[type="search"] {
 [role="tab"], button, select, input, textarea { font-family: inherit; }
 .brand, .field, .article-card, .stat-card, .card-head > * { min-width: 0; }
 .nav-tab { flex: 0 1 auto; }
-.a11y-tools { flex-wrap: wrap; }
-.zoom-btn[aria-pressed="true"] { color: var(--navy); border-color: var(--navy); background: var(--primary-soft); }
 .chip[aria-pressed="true"] { font-weight: 800; }
 .agency-mobile { display: none; }
 .filter-grid > button { align-self: end; }
