@@ -65,7 +65,7 @@ jobs:
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
           HOURS_LOOKBACK: "168"
         run: python collect_briefing.py
-      - name: 공개 파일 점검 및 기사 내 연락처 가림
+      - name: 공개 파일 점검 및 기사 정리
         env:
           NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}

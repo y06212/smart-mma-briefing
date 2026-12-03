@@ -53,6 +53,45 @@ class AgencyTests(unittest.TestCase):
         for name in ["병무청", "중앙병역판정검사소", "사회복무연수센터", "대체역심사위원회"]:
             self.assertEqual(briefing.HQ, briefing.classify_agency(f"{name} 발표", ""))
 
+    def test_place_names_alone_are_not_relevant(self):
+        for summary in (
+            "하나로마트는 병무청역점에서 매출을 올렸다.",
+            "하나로마트(병무청 역점)에서 행사를 연다.",
+            "부산울산지방병무청 인근에 견본주택이 들어선다.",
+            "서울지방병무청역 2번 출구로 오면 된다.",
+        ):
+            with self.subTest(summary=summary):
+                self.assertFalse(briefing.is_relevant_article("매출 및 신규 점포 안내", summary))
+
+    def test_relevant_topic_or_real_agency_action_is_kept(self):
+        samples = [
+            ("병무청 역할과 정책", ""),
+            ("입영 기피 사건 법원 선고", ""),
+            ("이(e)-병무지갑 이용 안내", ""),
+            ("기술행정병 연단위 모집", ""),
+            ("병무청역 주변에서 병역판정검사를 안내했다", "서울지방병무청은 간이 상담을 운영했다."),
+        ]
+        for title, summary in samples:
+            with self.subTest(title=title):
+                self.assertTrue(briefing.is_relevant_article(title, summary))
+        self.assertEqual("서울지방병무청", briefing.classify_agency(*samples[-1]))
+
+    def test_later_bank_partnership_and_unrelated_caption_are_not_main_news(self):
+        self.assertFalse(briefing.is_relevant_article(
+            "은행 지점 줄이고 출장소 늘렸다",
+            "은행이 올해 지점 8곳을 합쳤다... 병무청과 나라사랑카드 사업에 참여했다.",
+        ))
+        self.assertFalse(briefing.is_relevant_article(
+            "지역 일반 행사", "병역판정검사 모습. 기사 내용과 직접적인 관련이 없는 사진. 행사를 열었다.",
+        ))
+        self.assertTrue(briefing.is_relevant_article("나라사랑카드 발급 일정 발표", "은행 서비스 변경을 알렸다."))
+
+    def test_visible_text_removes_source_addresses_and_repeated_title(self):
+        title = "병역판정검사 일정 안내"
+        self.assertEqual(title, briefing.article_text(f"{title} - https://example.test/path"))
+        self.assertEqual("", briefing.article_summary(title, f"{title} http://example.test/path"))
+        self.assertEqual("검사 일정을 안내했다.", briefing.article_summary(title, "검사 일정을 안내했다. www.example.test"))
+
 
 class UrlTests(unittest.TestCase):
     def test_accepts_public_http_https_and_article_ids(self):
@@ -168,6 +207,16 @@ class FetchTests(unittest.TestCase):
     now = dt.datetime(2026, 12, 3, 18, tzinfo=briefing.KST)
     cutoff = now - dt.timedelta(hours=24)
     datestring = "Thu, 03 Dec 2026 04:00:00 GMT"
+
+    def test_naver_and_google_reject_only_place_mentions(self):
+        naver = {"items": [{"title": "농협 매출 증가", "description": "병무청역점 매출이 증가했다.",
+                            "originallink": "https://example.test/a", "pubDate": self.datestring}]}
+        rss = f"""<rss><channel><item><title>농협 매출 증가</title><description>병무청 역점 매출</description>
+        <link>https://example.test/a</link><pubDate>{self.datestring}</pubDate></item></channel></rss>"""
+        with patch.object(briefing, "http_get", return_value=json.dumps(naver).encode()):
+            self.assertEqual([], briefing.fetch_naver_api("병무청", self.cutoff, self.now, "dummy-id", "dummy-secret"))
+        with patch.object(briefing, "http_get", return_value=rss.encode()):
+            self.assertEqual([], briefing.fetch_google_rss("병무청", self.cutoff, self.now))
 
     def test_naver_uses_hub_headers_and_falls_back_to_safe_portal_url(self):
         items = [
@@ -291,6 +340,22 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as error:
             briefing.check_public_files(self.path, (secret,))
         self.assertNotIn(secret, str(error.exception))
+
+    def test_prepare_existing_public_data_removes_location_only_article_and_cleans_output(self):
+        snapshot = json.loads(self.original)
+        snapshot.update(agencies=[briefing.HQ], generated_at=dt.datetime.now(briefing.KST).isoformat())
+        good = snapshot["articles"][0]
+        good["summary"] = "상담 일정 발표. https://example.test/guide"
+        snapshot["articles"].append({**good, "title": "농협 매출 증가", "summary": "병무청역점 매출 증가"})
+        self.path.write_text(json.dumps(snapshot), encoding="utf-8")
+        now = dt.datetime.now(briefing.KST)
+        self.assertEqual(1, len(briefing.read_previous(self.path, now - dt.timedelta(days=1), now)))
+        briefing.check_public_files(self.path, (), redact=True)
+        prepared = json.loads(self.path.read_text(encoding="utf-8"))
+        article, = prepared["articles"]
+        self.assertEqual("상담 일정 발표.", article["summary"])
+        self.assertEqual(good["link"], article["link"])
+        self.assertEqual(snapshot["generated_at"], prepared["generated_at"])
 
 
 if __name__ == "__main__":

@@ -207,6 +207,22 @@ PRIVATE_TEXT = re.compile(
     r"(?<!\d)01[016789][ -]?\d{3,4}[ -]?\d{4}(?!\d)|"
     r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
 )
+ARTICLE_URL = re.compile(r"(?:https?://|www\.)[^\s<>\[\]()\"']+", re.I)
+PLACE_REFERENCE = re.compile(
+    r"병무\s*(?:지\s*)?청\s*(?:역\s*(?:점|세권|사)?(?=$|[^가-힣]|에서|으로|인근|주변|은|는|이|가|에|의|도)"
+    r"|(?:앞|뒤|옆|맞은편|건너편|사거리|정류장|인근|부근|주변|방면|입구)(?=$|[^가-힣]|에서|으로|에|의|은|는))"
+)
+AGENCY_MENTION = re.compile(r"병무\s*(?:지\s*)?청|병무\s*청장|중앙\s*병역판정검사소|병무\s*민원상담소")
+BRIEFING_TOPIC = re.compile(
+    r"병역\s*(?:판정|검사|의무|기피|거부|면탈|명문가|이행|준비역|진로|특례|처분|법|자원|제도|지정업체|문화)"
+    r"|(?:병역을|병역에|병역은)\s|병무\s*(?:행정|민원|상담|담당|지갑)|사회\s*복무\s*(?:요원|연수센터)"
+    r"|대체\s*역\s*(?:심사|복무)|(?:현역병|모집병|입영|입대)\s*(?:모집|연기|통지|신청|대상|일자|자원)"
+    r"|입영\s*(?:판정검사|지원|기피|거부|장병)|현역\s*(?:입영|입대)|기술\s*행정병|대체\s*복무|징병\s*검사"
+    r"|동원\s*(?:훈련|소집)|동반\s*입대병|전문\s*연구\s*요원|산업\s*기능\s*요원"
+    r"|국군\s*체육\s*부대|나라\s*사랑\s*카드|과학\s*기술\s*병"
+)
+EXCERPT_BREAK = re.compile(r"\.{2,}|…+|(?<=[.!?])\s+")
+PHOTO_CAPTION = re.compile(r"기사\s*내용과\s*(?:직접적인\s*)?관련(?:이\s*없는|은\s*없음)\s*(?:사진|이미지)[.!?]?")
 UNICODE_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 HOST_PATTERN = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?\Z")
 HEADLINE_PREFIX = re.compile(r"^\s*(?:\[(?:속보|종합|단독|현장|포토|영상)(?:\s*\d+보)?\]\s*)+")
@@ -255,6 +271,31 @@ def clean_html_text(value: object) -> str:
 
 def public_text(value: object) -> str:
     return PRIVATE_TEXT.sub("[가림]", clean_html_text(value))
+
+
+def article_text(value: object) -> str:
+    cleaned = " ".join(ARTICLE_URL.sub(" ", public_text(value)).split())
+    return re.sub(r"\s+[|·–—-]\s*$", "", cleaned).strip()
+
+
+def article_summary(title: str, value: object) -> str:
+    summary = article_text(value)
+    if summary.rstrip(" .…") == title.rstrip(" .…"):
+        return ""
+    return summary
+
+
+def article_context(value: str) -> str:
+    return PLACE_REFERENCE.sub(" ", unicodedata.normalize("NFKC", clean_html_text(value)))
+
+
+def is_relevant_article(title: str, summary: str) -> bool:
+    # 제목에 업무 근거가 없으면 설명의 첫 문장에 실제 관련 내용이 있는지 확인한다.
+    # 글 후반의 제휴 사례나 장소·사진 설명만으로 본문 전체를 수집하지 않는다.
+    summary = PHOTO_CAPTION.split(article_context(summary), maxsplit=1)[-1].strip(" .…")
+    lead = EXCERPT_BREAK.split(summary, maxsplit=1)[0]
+    return any(AGENCY_MENTION.search(context) or BRIEFING_TOPIC.search(context)
+               for context in (article_context(title), lead))
 
 
 def safe_url(value: object) -> str:
@@ -328,8 +369,7 @@ def parse_pub_date(date_str: object, tz_kst: dt.timezone) -> Optional[dt.datetim
 
 
 def classify_agency(title: str, summary: str) -> str:
-    for text in (title, summary):
-        text = unicodedata.normalize("NFKC", clean_html_text(text))
+    for text in map(article_context, (title, summary)):
         matches = [name for name, aliases in AGENCY_PATTERNS if any(p.search(text) for p in aliases)]
         if len(matches) == 1:
             return matches[0]
@@ -508,13 +548,15 @@ def fetch_google_rss(query: str, cutoff: dt.datetime, now: dt.datetime) -> List[
             title = title[: -(len(source_name) + 3)].strip()
         elif not source_name and " - " in title:
             title, source_name = title.rsplit(" - ", 1)
-        if not title:
-            continue
         summary = public_text(item.findtext("description", ""))
         if summary.startswith(raw_title) or summary == title:
             summary = summary.removeprefix(raw_title).removeprefix(title).strip(" -")
             if summary == source_name:
                 summary = ""
+        title = article_text(title)
+        summary = article_summary(title, summary)
+        if not title or not is_relevant_article(title, summary):
+            continue
         items.append(NewsArticle(
             title, link, resolve_press(source_name, url_host(source_url) or url_host(link)),
             pub_dt, summary, classify_agency(title, summary), "구글 뉴스 RSS",
@@ -534,13 +576,13 @@ def fetch_naver_api(
     for entry in data["items"]:
         if not isinstance(entry, dict):
             continue
-        title = public_text(entry.get("title"))
-        summary = public_text(entry.get("description"))
+        title = article_text(entry.get("title"))
+        summary = article_summary(title, entry.get("description"))
         original = safe_url(entry.get("originallink"))
         portal = safe_url(entry.get("link"))
         link = original or portal
         pub_dt = parse_pub_date(entry.get("pubDate"), KST)
-        if not title or not link or not pub_dt or not cutoff <= pub_dt <= now:
+        if not title or not link or not pub_dt or not cutoff <= pub_dt <= now or not is_relevant_article(title, summary):
             continue
         items.append(NewsArticle(
             title, link, resolve_press("", url_host(link)), pub_dt, summary,
@@ -586,10 +628,12 @@ def read_previous(path: Path, cutoff: dt.datetime, now: dt.datetime) -> List[New
         except (KeyError, TypeError, ValueError):
             continue
         link = safe_url(row.get("link"))
-        title = public_text(row.get("title"))
+        title = article_text(row.get("title"))
         if not link or not title or not cutoff <= published <= now:
             continue
-        summary = public_text(row.get("summary"))
+        summary = article_summary(title, row.get("summary"))
+        if not is_relevant_article(title, summary):
+            continue
         presses = row.get("related_press")
         items.append(NewsArticle(
             title, link, resolve_press(public_text(row.get("press")), url_host(link)),
@@ -653,13 +697,23 @@ def check_public_files(output_path: Path, credentials: Sequence[str], *, redact:
             check_existing_credentials(file, credentials)
 
     if redact:
-        contact_count = 0
+        prepared = []
         for row in articles:
-            for key in ("title", "summary", "press", "press_display"):
-                if isinstance(row.get(key), str):
-                    row[key], count = PRIVATE_TEXT.subn("[가림]", row[key])
-                    contact_count += count
-        if contact_count:
+            title = article_text(row["title"])
+            summary = article_summary(title, row.get("summary"))
+            if not title or not is_relevant_article(title, summary):
+                continue
+            clean = {**row, "title": title, "summary": summary}
+            for key in ("press", "press_display"):
+                if isinstance(clean.get(key), str):
+                    clean[key] = PRIVATE_TEXT.sub("[가림]", clean[key])
+            if PLACE_REFERENCE.search(row["title"]) or PLACE_REFERENCE.search(str(row.get("summary", ""))):
+                clean["agency"] = classify_agency(title, summary)
+            prepared.append(clean)
+        if not prepared:
+            raise SystemExit("공개할 수 있는 병무 관련 기사가 없습니다. 기존 자료는 유지합니다.")
+        if prepared != articles:
+            snapshot["articles"] = prepared
             write_snapshot(output_path, snapshot)
 
 

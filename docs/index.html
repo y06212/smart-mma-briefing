@@ -14,6 +14,7 @@
 <link rel="icon" href="./emblem.png" type="image/png">
 <link rel="apple-touch-icon" href="./apple-touch-icon.png">
 <link rel="stylesheet" href="./style.css">
+<script src="./hwpx.js" defer></script>
 <script src="./app.js" defer></script>
 </head>
 <body>
@@ -58,7 +59,8 @@
   <section id="viewNews" role="tabpanel" aria-labelledby="btnTabNews">
     <div class="kpi-grid" id="kpiNews" aria-label="조회 기간 보도 현황"></div>
 
-    <section class="filter-box" aria-label="기사 검색 조건">
+    <details id="articleFilters" class="filter-box" open>
+      <summary>기사 검색 및 조건 설정</summary>
       <div class="filter-grid">
         <div class="field">
           <label for="pinnedSelect">우선 표시할 기관</label>
@@ -84,15 +86,24 @@
         <select id="agencySelect" disabled><option value="ALL">전체 기관</option></select>
       </div>
       <div class="chip-bar" id="agencyChips" role="group" aria-label="기관별 기사 보기"></div>
-    </section>
+    </details>
 
-    <section id="execSummary" class="briefing-summary" aria-labelledby="summaryTitle" hidden>
-      <div class="summary-header">
-        <h2 id="summaryTitle" class="section-title">핵심 요약 정리</h2>
-        <button type="button" class="report-btn" id="summaryCopyBtn" disabled>요약만 복사</button>
+    <section id="todayNews" class="today-news" aria-labelledby="todayNewsTitle" hidden>
+      <div class="today-header">
+        <h2 id="todayNewsTitle">오늘의 핵심뉴스</h2>
+        <time id="todayDate" class="today-date"></time>
       </div>
-      <div id="summaryContent"></div>
-      <p id="summaryStatus" class="action-status summary-action-status" role="status"></p>
+      <div class="today-actions">
+        <p class="today-count" id="todayCount"></p>
+        <div class="report-actions" role="group" aria-label="오늘 기사 전체를 공유하거나 저장">
+          <button type="button" class="report-btn" id="copyBtn" disabled>오늘 브리핑 텍스트 복사</button>
+          <button type="button" class="report-btn report-primary" id="hwpxBtn" disabled>HWPX 다운로드</button>
+          <button type="button" class="report-btn" id="printBtn" disabled>오늘 기사 인쇄 / PDF</button>
+        </div>
+      </div>
+      <p id="actionStatus" class="action-status today-status" role="status"></p>
+      <ol id="headlineList" class="headline-list"></ol>
+      <p id="headlineEmpty" class="headline-empty" hidden>현재 검색 조건에 맞는 오늘 기사가 없습니다.</p>
     </section>
 
     <div class="result-header">
@@ -100,13 +111,9 @@
         <h2 class="section-title">기사 목록</h2>
         <p id="resultMeta" class="result-meta" role="status">기사를 불러오는 중입니다.</p>
       </div>
-      <div class="report-actions" role="group" aria-label="브리핑 공유 및 인쇄">
-        <button type="button" class="report-btn" id="csvBtn" disabled>엑셀용 CSV 저장</button>
-        <button type="button" class="report-btn" id="copyBtn" disabled>오늘 브리핑 텍스트 복사</button>
-        <button type="button" class="report-btn" id="printBtn" disabled>보고서 인쇄 / PDF 저장</button>
-      </div>
+      <button type="button" class="report-btn" id="csvBtn" disabled>엑셀용 CSV 저장</button>
     </div>
-    <p id="actionStatus" class="action-status" role="status"></p>
+    <p id="csvStatus" class="action-status" role="status"></p>
     <div id="loadError" class="empty-state" hidden>
       <p>기사를 불러오지 못했습니다. 인터넷 연결을 확인해 주세요.</p>
       <button type="button" class="report-btn" id="retryBtn">다시 불러오기</button>

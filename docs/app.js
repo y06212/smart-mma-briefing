@@ -4,17 +4,11 @@ const DEFAULT_PINNED = "강원영동병무지청";
 const HQ = "병무청(본청·소속기관)";
 const HOUR = 3_600_000;
 const PERIODS = new Map([[24, "최근 24시간"], [48, "최근 48시간"], [72, "최근 72시간"], [168, "최근 7일"]]);
-const TOPICS = [
-  ["병역판정검사", ["병역판정검사", "신체검사", "판정검사", "검사장"]],
-  ["사회복무요원", ["사회복무요원", "사회복무", "복무기관"]],
-  ["현역병·모집병", ["현역병", "모집병", "입영", "동반입대", "상근예비역"]],
-  ["채용·인사", ["채용", "합격자", "임기제", "공고", "모집"]],
-  ["병역면탈·단속", ["면탈", "기피", "단속", "수사", "적발", "포렌식"]],
-  ["병역진로·홍보", ["진로설계", "설명회", "병역명문가", "캠페인", "청렴", "모니터단"]],
-  ["제도·디지털", ["디지털", "플랫폼", "개정", "병역법", "휴무", "점검"]],
-];
 const KOREAN_DATE = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
+});
+const DISPLAY_DATE = new Intl.DateTimeFormat("ko-KR", {
+  timeZone: "Asia/Seoul", year: "numeric", month: "long", day: "numeric", weekday: "short",
 });
 const KOREAN_TIME = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
@@ -99,12 +93,14 @@ function readSnapshot(value) {
   const agencies = [...new Set(strings(value.agencies))];
   const articles = value.articles.flatMap(row => {
     const date = Date.parse(row?.published_at);
-    if (!Number.isFinite(date) || !text(row?.title)) return [];
+    const title = articleText(text(row?.title));
+    const summary = articleText(text(row?.summary));
+    if (!Number.isFinite(date) || !title || isLegacyLocationOnly(title, summary)) return [];
     const press = text(row.press, "언론사 미상");
     const related = [...new Set(strings(row.related_press))].filter(name => name !== press);
     return [{
-      date, title: text(row.title), link: safeArticleUrl(row.link), press, related,
-      summary: text(row.summary), agency: text(row.agency, HQ),
+      date, title, link: safeArticleUrl(row.link), press, related,
+      summary, agency: text(row.agency, HQ),
       urgent: strings(row.urgent_hits), major: row.is_major === true,
     }];
   });
@@ -190,35 +186,68 @@ function pressLabel(article) {
   return article.related.length ? `${article.press} 외 ${article.related.length}곳` : article.press;
 }
 
-function summarize(articles) {
-  if (!articles.length) return [];
-  const offices = new Set(articles.map(a => a.agency));
-  const topics = TOPICS.map(([label, keywords]) => [label, articles.filter(a =>
-    keywords.some(keyword => a.title.includes(keyword) || a.summary.includes(keyword))).length])
-    .filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]).slice(0, 3);
-  const urgent = articles.filter(a => a.urgent.length).sort((a, b) => b.date - a.date);
-  const featured = articles.reduce((a, b) => a.related.length > b.related.length ||
-    (a.related.length === b.related.length && a.date >= b.date) ? a : b);
-  const label = featured.related.length ? "여러 언론사가 보도한 기사" : "가장 최근 기사";
-  const describe = a => `${a.agency} · ${a.title} (${pressLabel(a)})`;
-  const rows = [{ label: "보도 현황", value: `${offices.size}개 기관 관련 기사 ${articles.length}건` }];
-  if (topics.length) rows.push({ label: "주요 주제", value: topics.map(([name, count]) => `${name} ${count}건`).join(" · ") });
-  rows.push({
-    label: "긴급 키워드", urgent: urgent.length > 0,
-    value: urgent.length ? `${urgent.length}건 · ${describe(urgent[0])}` : "해당 기사 없음",
-  });
-  rows.push({ label, value: describe(featured) });
-  return rows;
+function articleText(value) {
+  return value.replace(/(?:https?:\/\/|www\.)[^\s<>"'()[\]]+/giu, " ")
+    .replace(/\s+/gu, " ").replace(/\s+[|·–—-]\s*$/u, "").trim();
 }
 
-function summaryList(rows) {
-  const list = element("ul", "summary-list");
-  for (const row of rows) {
-    const item = element("li");
-    item.append(element("strong", row.urgent ? "summary-urgent" : "", row.label), ` ${row.value}`);
-    list.append(item);
-  }
-  return list;
+function isLegacyLocationOnly(title, summary) {
+  // 이전 정상 캐시에 남아 있을 수 있는 병무청역·점포명 사례도 화면에서 제외한다.
+  const merged = `${title} ${summary}`;
+  const cleaned = merged.replace(/병무\s*청\s*역\s*(?:점|세권|사)?(?=$|[^가-힣]|에서|으로|인근|주변|은|는|이|가|에|의|도)/gu, " ");
+  return cleaned !== merged &&
+    !/병무\s*(?:지\s*)?청|병역|사회\s*복무|입영|징병\s*검사|기술\s*행정병|대체\s*복무/u.test(cleaned);
+}
+
+function articleExcerpt(article) {
+  const summary = article.summary;
+  const withoutEnding = value => value.replace(/[ .…]+$/u, "");
+  if (!summary || withoutEnding(summary) === withoutEnding(article.title)) return "";
+  const sentences = summary.match(/.+?(?:[.!?](?=\s|$)|$)/gu) || [];
+  const excerpt = sentences.slice(0, 2).join("").trim();
+  if (excerpt.length <= 175) return excerpt;
+  const cut = excerpt.lastIndexOf(" ", 174);
+  return excerpt.slice(0, cut > 145 ? cut : 175).replace(/[ .…]+$/u, "") + "…";
+}
+
+function todayArticles(articles, date = Date.now()) {
+  const key = KOREAN_DATE.format(date);
+  return articles.filter(article => KOREAN_DATE.format(article.date) === key);
+}
+
+function headlineScore(article) {
+  return [Number(article.urgent.length > 0), article.related.length, Number(article.major), article.date];
+}
+
+let renderedDay = "";
+
+function renderHeadlines(articles, date) {
+  const today = byId("todayDate");
+  renderedDay = KOREAN_DATE.format(date);
+  today.dateTime = renderedDay;
+  today.textContent = DISPLAY_DATE.format(date);
+  byId("todayNews").hidden = false;
+  byId("headlineEmpty").hidden = articles.length > 0;
+  const ordered = [...articles].sort((a, b) => {
+    const left = headlineScore(a);
+    const right = headlineScore(b);
+    return right[0] - left[0] || right[1] - left[1] || right[2] - left[2] || right[3] - left[3];
+  });
+  byId("headlineList").replaceChildren(...ordered.slice(0, 3).map(article => {
+    const item = element("li", "headline-card");
+    const meta = element("div", "headline-meta");
+    meta.append(element("span", "headline-agency", article.agency));
+    if (article.urgent.length) meta.append(element("span", "badge badge-urgent", "긴급"));
+    const title = element("h3", "headline-title");
+    addArticleLink(title, article, article.title);
+    item.append(meta, title);
+    const excerpt = articleExcerpt(article);
+    if (excerpt) item.append(element("p", "headline-excerpt", excerpt));
+    return item;
+  }));
+  byId("todayCount").textContent = articles.length ? `오늘 기사 ${articles.length}건` : "";
+  for (const id of ["copyBtn", "printBtn"]) byId(id).disabled = !articles.length;
+  byId("hwpxBtn").disabled = !articles.length;
 }
 
 function addArticleLink(node, article, label) {
@@ -299,11 +328,8 @@ function render() {
   const matches = matchingArticles(base);
   renderAgencyControls(matches);
   const selected = visibleArticles(matches);
-  const summary = summarize(selected);
-  byId("execSummary").hidden = false;
-  byId("summaryCopyBtn").disabled = !summary.length;
-  byId("summaryContent").replaceChildren(summary.length ? summaryList(summary) :
-    element("p", "summary-empty", "검색 조건에 맞는 기사가 없습니다."));
+  const now = Date.now();
+  renderHeadlines(todayArticles(selected, now), now);
   const counts = [
     ["조회 기간 기사", base.length],
     [state.pinned, base.filter(article => article.agency === state.pinned).length],
@@ -318,7 +344,7 @@ function render() {
   const result = byId("resultMeta");
   const message = `검색 조건에 맞는 기사 ${selected.length}건`;
   if (result.textContent !== message) result.textContent = message;
-  for (const id of ["csvBtn", "copyBtn", "printBtn"]) byId(id).disabled = !selected.length;
+  byId("csvBtn").disabled = !selected.length;
   byId("articleList").replaceChildren(...(selected.length ? selected.map(articleCard) : [
     element("p", "empty-state", "검색 조건에 맞는 기사가 없습니다. 조회 기간을 넓히거나 검색어를 지워 주세요."),
   ]));
@@ -326,7 +352,7 @@ function render() {
 
 function updateStatus(message) {
   byId("actionStatus").textContent = message;
-  if (!message) byId("summaryStatus").textContent = "";
+  if (!message) byId("csvStatus").textContent = "";
 }
 
 function csvCell(value) {
@@ -341,73 +367,55 @@ function downloadCsv() {
   const articles = visibleArticles();
   if (!articles.length) return;
   const rows = [
-    ["기관", "보도 시각 (한국시간)", "제목", "대표 언론사", "함께 보도한 언론사", "긴급 키워드", "요약", "원문 주소"],
+    ["기관", "보도 시각 (한국시간)", "제목", "대표 언론사", "함께 보도한 언론사", "긴급 키워드", "요약"],
     ...articles.map(a => [a.agency, KOREAN_TIME.format(a.date), a.title, a.press,
-      a.related.join(", "), a.urgent.join(", "), a.summary, a.link]),
+      a.related.join(", "), a.urgent.join(", "), articleExcerpt(a)]),
   ];
   const blob = new Blob(["\uFEFF", rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n"],
     { type: "text/csv;charset=utf-8" });
+  downloadFile(blob, `스마트-병무-언론브리핑-${KOREAN_DATE.format(state.data.generated)}.csv`);
+  byId("csvStatus").textContent = `기사 ${articles.length}건을 CSV 파일로 저장하도록 요청했습니다.`;
+}
+
+function downloadFile(blob, name) {
   const url = URL.createObjectURL(blob);
   const link = element("a");
   link.href = url;
-  link.download = `스마트-병무-언론브리핑-${KOREAN_DATE.format(state.data.generated)}.csv`;
+  link.download = name;
   document.body.append(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
-  updateStatus(`기사 ${articles.length}건을 CSV 파일로 저장하도록 요청했습니다.`);
 }
 
-function plainLine(value) {
-  return value.replace(/[\r\n\t\u2028\u2029]+/g, " ").trim();
-}
-
-function reportContext() {
-  return [
-    PERIODS.get(state.hours), state.agency === "ALL" ? "전체 기관" : state.agency,
-    state.keyword.trim() ? `검색어 ${plainLine(state.keyword)}` : "",
-    state.urgentOnly ? "긴급 이슈만" : "",
-  ].filter(Boolean).join(" · ");
+function todayBriefing() {
+  const now = Date.now();
+  const date = KOREAN_DATE.format(now);
+  const articles = state.data ? todayArticles(visibleArticles(), now) : [];
+  return {
+    date,
+    title: "오늘의 병무 언론브리핑",
+    subtitle: `${date} (한국시간) · ${articles.length}건`,
+    items: articles.map((article, index) => ({
+      title: `${index + 1}. ${article.title}`,
+      summary: articleExcerpt(article),
+    })),
+  };
 }
 
 async function copyToday() {
-  const today = KOREAN_DATE.format(Date.now());
-  const articles = visibleArticles().filter(article => KOREAN_DATE.format(article.date) === today);
-  if (!articles.length) {
-    updateStatus("현재 검색 조건에 맞는 오늘 기사가 없습니다. 오늘은 한국시간을 기준으로 합니다.");
+  const briefing = todayBriefing();
+  if (!briefing.items.length) {
+    updateStatus("현재 검색 조건에 맞는 오늘 기사가 없습니다.");
     return;
   }
-  const lines = articles.map((article, index) => [
-    `${index + 1}. ${plainLine(article.title)}`,
-    `   ${plainLine(article.agency)} · ${plainLine(pressLabel(article))} · ${KOREAN_TIME.format(article.date)}`,
-    article.urgent.length ? `   긴급 키워드 ${plainLine(article.urgent.join(", "))}` : "",
-    article.summary ? `   ${plainLine(article.summary)}` : "",
-    article.link ? `   ${article.link}` : "",
-  ].filter(Boolean).join("\n"));
-  const content = [`스마트 병무 언론브리핑 | ${today} (한국시간) · ${articles.length}건`,
-    reportContext(), "", ...lines].join("\n");
-  await copyText(content, `오늘 기사 ${articles.length}건을 복사했습니다.`, "오늘 브리핑 텍스트", "copyBtn");
-}
-
-async function copySummary() {
-  const rows = summarize(visibleArticles());
-  if (!rows.length) return;
-  const content = [
-    `스마트 병무 언론브리핑 핵심 요약 | ${KOREAN_TIME.format(state.data.generated)} (한국시간)`,
-    reportContext(), ...rows.map(row => `- ${row.label} ${plainLine(row.value)}`),
-  ].join("\n");
-  await copyText(content, "핵심 요약을 복사했습니다.", "핵심 요약 텍스트", "summaryCopyBtn");
-}
-
-async function copyText(content, message, title, buttonId) {
+  const blocks = briefing.items.map(item => [item.title, item.summary].filter(Boolean).join("\n"));
+  const content = [briefing.title, briefing.subtitle, "", blocks.join("\n\n")].join("\n");
   try {
     await navigator.clipboard.writeText(content);
-    const status = buttonId === "summaryCopyBtn" ? byId("summaryStatus") : byId("actionStatus");
-    status.textContent = message;
+    updateStatus(`오늘 기사 ${briefing.items.length}건을 복사했습니다.`);
   } catch {
     const dialog = byId("copyDialog");
-    dialog.dataset.opener = buttonId;
-    byId("copyTitle").textContent = title;
     byId("manualCopy").value = content;
     dialog.showModal();
     byId("manualCopy").focus();
@@ -415,30 +423,43 @@ async function copyText(content, message, title, buttonId) {
   }
 }
 
+let hwpxPending = false;
+async function downloadTodayHwpx() {
+  const briefing = todayBriefing();
+  if (!briefing.items.length || hwpxPending) return;
+  hwpxPending = true;
+  const button = byId("hwpxBtn");
+  button.setAttribute("aria-busy", "true");
+  updateStatus("오늘 브리핑 파일을 만드는 중입니다.");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const response = await fetch("./hwpx-template.json", { cache: "no-store", redirect: "error", signal: controller.signal });
+    if (!response.ok) throw new Error("HWPX template unavailable");
+    const blob = buildBriefingHwpx(await response.json(), briefing);
+    downloadFile(blob, `오늘의-병무-언론브리핑-${briefing.date}.hwpx`);
+    updateStatus(`오늘 기사 ${briefing.items.length}건을 HWPX 파일로 저장하도록 요청했습니다.`);
+  } catch {
+    updateStatus("HWPX 파일을 만들지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.");
+  } finally {
+    clearTimeout(timeout);
+    hwpxPending = false;
+    button.removeAttribute("aria-busy");
+  }
+}
+
 function preparePrint() {
   const report = byId("printReport");
-  if (!state.data) {
-    report.replaceChildren(element("p", "", "인쇄할 기사가 없습니다."));
-    return;
-  }
-  const articles = visibleArticles();
-  const summary = summarize(articles);
+  const briefing = todayBriefing();
   const header = element("header");
-  header.append(element("h1", "", "스마트 병무 언론브리핑"),
-    element("p", "", `자료 기준 ${KOREAN_TIME.format(state.data.generated)} (한국시간) · 기사 ${articles.length}건`),
-    element("p", "", reportContext()));
-  if (summary.length) header.append(summaryList(summary));
-  report.replaceChildren(header, ...articles.map((article, index) => {
+  header.append(element("h1", "", briefing.title), element("p", "", briefing.subtitle));
+  report.replaceChildren(header, ...briefing.items.map(item => {
     const card = element("article", "print-article");
-    card.append(element("h2", "", `${index + 1}. ${article.title}`),
-      element("p", "", `${article.agency} · ${pressLabel(article)} · ${KOREAN_TIME.format(article.date)}`));
-    if (article.related.length) card.append(element("p", "", `함께 보도한 언론사 ${article.related.join(", ")}`));
-    if (article.urgent.length) card.append(element("p", "", `긴급 키워드 ${article.urgent.join(", ")}`));
-    if (article.summary) card.append(element("p", "", article.summary));
-    if (article.link) addArticleLink(card, article, article.link);
+    card.append(element("h2", "", item.title));
+    if (item.summary) card.append(element("p", "", item.summary));
     return card;
   }));
-  if (!articles.length) report.append(element("p", "", "검색 조건에 맞는 기사가 없습니다."));
+  if (!briefing.items.length) report.append(element("p", "", "현재 검색 조건에 맞는 오늘 기사가 없습니다."));
 }
 
 let loading = false;
@@ -468,6 +489,8 @@ async function loadBriefing() {
       byId("pinnedSelect").value = state.pinned;
       byId("pinnedSelect").disabled = false;
       byId("agencySelect").disabled = false;
+    }
+    if (!previous || snapshot.generated > previous.generated || (state.tab === 0 && renderedDay !== KOREAN_DATE.format(Date.now()))) {
       render();
     }
     const generated = state.data.generated;
@@ -479,6 +502,7 @@ async function loadBriefing() {
     if (retryHadFocus) byId("searchInput").focus();
     byId("loadError").hidden = true;
   } catch {
+    if (state.data && state.tab === 0 && renderedDay !== KOREAN_DATE.format(Date.now())) render();
     byId("metaLine").textContent = state.data ? "최신 기사를 확인하지 못해 기존 자료를 표시합니다." : "기사를 불러오지 못했습니다.";
     if (!state.data) {
       byId("resultMeta").textContent = "";
@@ -495,6 +519,7 @@ async function loadBriefing() {
 
 function init() {
   setZoom(Number(preference("mma_font_scale")));
+  if (matchMedia("(max-width: 719px)").matches) byId("articleFilters").open = false;
   document.querySelectorAll("[data-scale]").forEach(button => {
     button.addEventListener("click", () => setZoom(Number(button.dataset.scale)));
   });
@@ -542,13 +567,13 @@ function init() {
   });
   byId("csvBtn").addEventListener("click", downloadCsv);
   byId("copyBtn").addEventListener("click", copyToday);
-  byId("summaryCopyBtn").addEventListener("click", copySummary);
+  byId("hwpxBtn").addEventListener("click", downloadTodayHwpx);
   byId("printBtn").addEventListener("click", () => {
     preparePrint();
     window.print();
   });
   byId("closeCopy").addEventListener("click", () => byId("copyDialog").close());
-  byId("copyDialog").addEventListener("close", event => byId(event.currentTarget.dataset.opener)?.focus());
+  byId("copyDialog").addEventListener("close", () => byId("copyBtn").focus());
   byId("retryBtn").addEventListener("click", loadBriefing);
   window.addEventListener("beforeprint", preparePrint);
   window.addEventListener("online", loadBriefing);
