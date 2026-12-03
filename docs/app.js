@@ -2,6 +2,8 @@
 
 const DEFAULT_PINNED = "강원영동병무지청";
 const HQ = "병무청(본청·소속기관)";
+const DEFENSE = "국방";
+const TOPIC_NAMES = new Map([["mma", "병무·소속기관"], ["defense", DEFENSE]]);
 const HOUR = 3_600_000;
 const PERIODS = new Map([[24, "최근 24시간"], [48, "최근 48시간"], [72, "최근 72시간"], [168, "최근 7일"]]);
 const KOREAN_DATE = new Intl.DateTimeFormat("sv-SE", {
@@ -26,6 +28,9 @@ const state = {
   pinned: preference("mma_pinned_agency") || DEFAULT_PINNED,
   hours: Number(preference("mma_hours")) || 48,
   agency: "ALL",
+  topic: "ALL",
+  briefingPeriod: preference("mma_briefing_period") === "today" ? "today" : "previous",
+  picked: new Set(),
   urgentOnly: false,
   keyword: "",
   tab: 0,
@@ -96,11 +101,17 @@ function readSnapshot(value) {
     const title = articleText(text(row?.title));
     const summary = articleText(text(row?.summary));
     if (!Number.isFinite(date) || !title || isLegacyLocationOnly(title, summary)) return [];
-    const press = text(row.press, "언론사 미상");
-    const related = [...new Set(strings(row.related_press))].filter(name => name !== press);
+    const category = row.category === "defense" || row.agency === DEFENSE ? "defense" : "mma";
+    const link = safeArticleUrl(row.link);
+    let press = text(row.press, "언론사 미상");
+    // 이전 캐시에 있는 지역지 보도도 정식 제호로 표시한다.
+    if (link && /(^|\.)gndomin\.com$/i.test(new URL(link).hostname)) press = "경남도민신문";
+    if (press === "gndomin.com") press = "경남도민신문";
+    const related = [...new Set(strings(row.related_press).map(name =>
+      name === "gndomin.com" ? "경남도민신문" : name))].filter(name => name !== press);
     return [{
-      date, title, link: safeArticleUrl(row.link), press, related,
-      summary, agency: text(row.agency, HQ),
+      date, title, link, press, related, category,
+      summary, agency: category === "defense" ? DEFENSE : text(row.agency, HQ),
       urgent: strings(row.urgent_hits), major: row.is_major === true,
     }];
   });
@@ -138,6 +149,7 @@ function timeFiltered() {
 function matchingArticles(base = timeFiltered()) {
   const keyword = state.keyword.trim().toLocaleLowerCase("ko-KR");
   return base.filter(article => {
+    if (state.topic !== "ALL" && article.category !== state.topic) return false;
     if (state.urgentOnly && !article.urgent.length) return false;
     const searchable = [article.title, article.summary, article.press, ...article.related];
     return !keyword || searchable.some(value => value.toLocaleLowerCase("ko-KR").includes(keyword));
@@ -155,16 +167,21 @@ function fillOptions(select, entries) {
 
 function renderAgencyControls(matches) {
   const counts = new Map();
-  matches.forEach(article => counts.set(article.agency, (counts.get(article.agency) || 0) + 1));
+  matches.filter(article => article.category === "mma")
+    .forEach(article => counts.set(article.agency, (counts.get(article.agency) || 0) + 1));
+  const defenseOnly = state.topic === "defense";
   const agencies = [...new Set([state.pinned, HQ, ...state.data.agencies])].filter(Boolean);
-  const options = [["ALL", `전체 기관 (${matches.length})`]];
+  const options = [["ALL", `전체 (${matches.length})`]];
   agencies.forEach(agency => {
     options.push([agency, `${agency} (${counts.get(agency) || 0})`]);
   });
   const select = byId("agencySelect");
+  byId("pinnedSelect").disabled = defenseOnly;
+  byId("agencyMobile").hidden = defenseOnly;
   fillOptions(select, options);
   select.value = state.agency;
   const container = byId("agencyChips");
+  container.hidden = defenseOnly;
   const focused = container.contains(document.activeElement) ? document.activeElement.dataset.agency : null;
   container.replaceChildren(...options.map(([agency, label]) => {
     const active = agency === state.agency;
@@ -210,9 +227,53 @@ function articleExcerpt(article) {
   return excerpt.slice(0, cut > 145 ? cut : 175).replace(/[ .…]+$/u, "") + "…";
 }
 
-function todayArticles(articles, date = Date.now()) {
-  const key = KOREAN_DATE.format(date);
-  return articles.filter(article => KOREAN_DATE.format(article.date) === key);
+function briefingStart(now) {
+  const midnight = Date.parse(`${KOREAN_DATE.format(now)}T00:00:00+09:00`);
+  return midnight - (state.briefingPeriod === "previous" ? 24 * HOUR : 0);
+}
+
+function briefingArticles(articles, now) {
+  const start = briefingStart(now);
+  return articles.filter(article => article.date >= start && article.date <= now);
+}
+
+function articleKey(article) {
+  return article.link || `${article.date} ${article.title}`;
+}
+
+function pickArticle(article) {
+  const key = articleKey(article);
+  const label = element("label", "article-choice");
+  const input = element("input");
+  input.type = "checkbox";
+  input.dataset.articlePick = key;
+  input.checked = state.picked.has(key);
+  input.setAttribute("aria-label", `브리핑에 담기 ${article.title}`);
+  input.addEventListener("change", () => {
+    if (input.checked) state.picked.add(key);
+    else state.picked.delete(key);
+    syncPicks();
+  });
+  label.append(input, "브리핑에 담기");
+  return label;
+}
+
+function syncPicks() {
+  document.querySelectorAll("[data-article-pick]").forEach(input => {
+    input.checked = state.picked.has(input.dataset.articlePick);
+  });
+  updateStatus("");
+  renderReportControls();
+}
+
+function renderReportControls() {
+  const report = todayBriefing();
+  const hasPicks = state.picked.size > 0;
+  byId("clearPicks").hidden = !hasPicks;
+  byId("todayCount").textContent = hasPicks
+    ? `선택 ${state.picked.size}건 · 현재 조건에서 내보낼 기사 ${report.count}건`
+    : `브리핑 기간 기사 ${report.count}건 · 기사를 선택하면 선택한 기사만 저장`;
+  for (const id of ["copyBtn", "printBtn", "hwpxBtn"]) byId(id).disabled = report.count === 0;
 }
 
 function headlineScore(article) {
@@ -233,7 +294,12 @@ function renderHeadlines(articles, date) {
     const right = headlineScore(b);
     return right[0] - left[0] || right[1] - left[1] || right[2] - left[2] || right[3] - left[3];
   });
-  byId("headlineList").replaceChildren(...ordered.slice(0, 3).map(article => {
+  const featured = ordered.slice(0, 3);
+  if (featured.length === 3 && featured.every(article => article.category === featured[0].category)) {
+    const other = ordered.find(article => article.category !== featured[0].category);
+    if (other) featured[2] = other;
+  }
+  byId("headlineList").replaceChildren(...featured.map(article => {
     const item = element("li", "headline-card");
     const meta = element("div", "headline-meta");
     meta.append(element("span", "headline-agency", article.agency));
@@ -243,11 +309,9 @@ function renderHeadlines(articles, date) {
     item.append(meta, title);
     const excerpt = articleExcerpt(article);
     if (excerpt) item.append(element("p", "headline-excerpt", excerpt));
+    item.append(pickArticle(article));
     return item;
   }));
-  byId("todayCount").textContent = articles.length ? `오늘 기사 ${articles.length}건` : "";
-  for (const id of ["copyBtn", "printBtn"]) byId(id).disabled = !articles.length;
-  byId("hwpxBtn").disabled = !articles.length;
 }
 
 function addArticleLink(node, article, label) {
@@ -262,7 +326,7 @@ function addArticleLink(node, article, label) {
   node.append(link);
 }
 
-function articleCard(article) {
+function articleCard(article, canPick) {
   const card = element("article", article.urgent.length ? "article-card urgent" : "article-card");
   const head = element("div", "card-head");
   head.append(element("span", "badge badge-agency", article.agency));
@@ -280,14 +344,16 @@ function articleCard(article) {
   if (article.related.length) {
     card.append(element("p", "art-also", `함께 보도한 언론사 ${article.related.join(", ")}`));
   }
+  if (canPick) card.append(pickArticle(article));
   return card;
 }
 
 function renderStats(base) {
-  const agency = new Map(), day = new Map(), press = new Map(), urgent = new Map();
+  const agency = new Map(), topic = new Map(), day = new Map(), press = new Map(), urgent = new Map();
   const bump = (map, key) => map.set(key, (map.get(key) || 0) + 1);
   base.forEach(article => {
-    bump(agency, article.agency);
+    if (article.category === "mma") bump(agency, article.agency);
+    bump(topic, TOPIC_NAMES.get(article.category));
     bump(day, KOREAN_DATE.format(article.date));
     [article.press, ...article.related].forEach(name => bump(press, name));
     article.urgent.forEach(keyword => bump(urgent, keyword));
@@ -313,7 +379,8 @@ function renderStats(base) {
   const grid = element("div", "stat-grid");
   grid.append(statCard("기관별 보도 건수", byCount(agency)), statCard("날짜별 보도 추이", [...day].sort()));
   byId("statsContent").replaceChildren(
-    grid, statCard("보도가 많은 언론사 10곳 (함께 보도한 언론사 포함)", byCount(press).slice(0, 10)),
+    statCard("보도 구분별 건수", byCount(topic)), grid,
+    statCard("보도가 많은 언론사 10곳 (함께 보도한 언론사 포함)", byCount(press).slice(0, 10)),
     statCard("긴급 키워드 현황", byCount(urgent)),
   );
 }
@@ -325,16 +392,21 @@ function render() {
     renderStats(base);
     return;
   }
-  const matches = matchingArticles(base);
+  const topicBase = state.topic === "ALL" ? base : base.filter(article => article.category === state.topic);
+  const matches = matchingArticles(topicBase);
   renderAgencyControls(matches);
   const selected = visibleArticles(matches);
   const now = Date.now();
-  renderHeadlines(todayArticles(selected, now), now);
+  const daily = briefingArticles(selected, now);
+  const eligible = new Set(daily.map(articleKey));
+  renderHeadlines(daily, now);
+  renderReportControls();
   const counts = [
-    ["조회 기간 기사", base.length],
-    [state.pinned, base.filter(article => article.agency === state.pinned).length],
-    ["긴급 키워드 포함", base.filter(article => article.urgent.length).length],
-    ["주요 언론사 대표 기사", base.filter(article => article.major).length],
+    ["조회 기간 기사", topicBase.length],
+    [state.topic === "defense" ? DEFENSE : state.pinned,
+      topicBase.filter(article => state.topic === "defense" ? article.category === "defense" : article.agency === state.pinned).length],
+    ["긴급 키워드 포함", topicBase.filter(article => article.urgent.length).length],
+    ["주요 언론사 대표 기사", topicBase.filter(article => article.major).length],
   ];
   byId("kpiNews").replaceChildren(...counts.map(([label, count], index) => {
     const card = element("div", index === 2 ? "kpi-card danger" : "kpi-card");
@@ -345,7 +417,7 @@ function render() {
   const message = `검색 조건에 맞는 기사 ${selected.length}건`;
   if (result.textContent !== message) result.textContent = message;
   byId("csvBtn").disabled = !selected.length;
-  byId("articleList").replaceChildren(...(selected.length ? selected.map(articleCard) : [
+  byId("articleList").replaceChildren(...(selected.length ? selected.map(article => articleCard(article, eligible.has(articleKey(article)))) : [
     element("p", "empty-state", "검색 조건에 맞는 기사가 없습니다. 조회 기간을 넓히거나 검색어를 지워 주세요."),
   ]));
 }
@@ -367,8 +439,8 @@ function downloadCsv() {
   const articles = visibleArticles();
   if (!articles.length) return;
   const rows = [
-    ["기관", "보도 시각 (한국시간)", "제목", "대표 언론사", "함께 보도한 언론사", "긴급 키워드", "요약"],
-    ...articles.map(a => [a.agency, KOREAN_TIME.format(a.date), a.title, a.press,
+    ["보도 구분", "기관", "보도 시각 (한국시간)", "제목", "대표 언론사", "함께 보도한 언론사", "긴급 키워드", "요약"],
+    ...articles.map(a => [TOPIC_NAMES.get(a.category), a.category === "mma" ? a.agency : "", KOREAN_TIME.format(a.date), a.title, a.press,
       a.related.join(", "), a.urgent.join(", "), articleExcerpt(a)]),
   ];
   const blob = new Blob(["\uFEFF", rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n"],
@@ -391,29 +463,38 @@ function downloadFile(blob, name) {
 function todayBriefing() {
   const now = Date.now();
   const date = KOREAN_DATE.format(now);
-  const articles = state.data ? todayArticles(visibleArticles(), now) : [];
+  const firstDate = KOREAN_DATE.format(briefingStart(now));
+  const articles = state.data ? briefingArticles(visibleArticles(), now).filter(article =>
+    (!state.picked.size || state.picked.has(articleKey(article)))) : [];
+  const groups = Array.from(TOPIC_NAMES, ([category, name]) => ({
+    name,
+    items: articles.filter(article => article.category === category).map((article, index) => {
+      const press = articleText(article.press);
+      const publisher = press && press !== "언론사 미상" && !/\.[a-z]{2,}\b/i.test(press) ? `[${press}] ` : "";
+      return { title: `${index + 1}. ${publisher}${article.title}`, summary: articleExcerpt(article) };
+    }),
+  })).filter(group => group.items.length);
   return {
     date,
     title: "오늘의 병무 언론브리핑",
-    subtitle: `${date} (한국시간) · ${articles.length}건`,
-    items: articles.map((article, index) => ({
-      title: `${index + 1}. ${article.title}`,
-      summary: articleExcerpt(article),
-    })),
+    subtitle: `${firstDate === date ? date : `${firstDate} ~ ${date}`} (한국시간) · ${articles.length}건`,
+    groups,
+    count: articles.length,
   };
 }
 
 async function copyToday() {
   const briefing = todayBriefing();
-  if (!briefing.items.length) {
-    updateStatus("현재 검색 조건에 맞는 오늘 기사가 없습니다.");
+  if (!briefing.count) {
+    updateStatus("현재 조건에 맞는 브리핑 기사가 없습니다.");
     return;
   }
-  const blocks = briefing.items.map(item => [item.title, item.summary].filter(Boolean).join("\n"));
+  const blocks = briefing.groups.map(group => [`[${group.name}]`, ...group.items.map(item =>
+    [item.title, item.summary].filter(Boolean).join("\n"))].join("\n\n"));
   const content = [briefing.title, briefing.subtitle, "", blocks.join("\n\n")].join("\n");
   try {
     await navigator.clipboard.writeText(content);
-    updateStatus(`오늘 기사 ${briefing.items.length}건을 복사했습니다.`);
+    updateStatus(`브리핑 기사 ${briefing.count}건을 복사했습니다.`);
   } catch {
     const dialog = byId("copyDialog");
     byId("manualCopy").value = content;
@@ -426,7 +507,7 @@ async function copyToday() {
 let hwpxPending = false;
 async function downloadTodayHwpx() {
   const briefing = todayBriefing();
-  if (!briefing.items.length || hwpxPending) return;
+  if (!briefing.count || hwpxPending) return;
   hwpxPending = true;
   const button = byId("hwpxBtn");
   button.setAttribute("aria-busy", "true");
@@ -438,7 +519,7 @@ async function downloadTodayHwpx() {
     if (!response.ok) throw new Error("HWPX template unavailable");
     const blob = buildBriefingHwpx(await response.json(), briefing);
     downloadFile(blob, `오늘의-병무-언론브리핑-${briefing.date}.hwpx`);
-    updateStatus(`오늘 기사 ${briefing.items.length}건을 HWPX 파일로 저장하도록 요청했습니다.`);
+    updateStatus(`브리핑 기사 ${briefing.count}건을 HWPX 파일로 저장하도록 요청했습니다.`);
   } catch {
     updateStatus("HWPX 파일을 만들지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.");
   } finally {
@@ -453,13 +534,17 @@ function preparePrint() {
   const briefing = todayBriefing();
   const header = element("header");
   header.append(element("h1", "", briefing.title), element("p", "", briefing.subtitle));
-  report.replaceChildren(header, ...briefing.items.map(item => {
-    const card = element("article", "print-article");
-    card.append(element("h2", "", item.title));
-    if (item.summary) card.append(element("p", "", item.summary));
-    return card;
+  report.replaceChildren(header, ...briefing.groups.map(group => {
+    const section = element("section");
+    section.append(element("h2", "print-topic", group.name), ...group.items.map(item => {
+      const card = element("article", "print-article");
+      card.append(element("h3", "", item.title));
+      if (item.summary) card.append(element("p", "", item.summary));
+      return card;
+    }));
+    return section;
   }));
-  if (!briefing.items.length) report.append(element("p", "", "현재 검색 조건에 맞는 오늘 기사가 없습니다."));
+  if (!briefing.count) report.append(element("p", "", "현재 조건에 맞는 브리핑 기사가 없습니다."));
 }
 
 let loading = false;
@@ -479,6 +564,8 @@ async function loadBriefing() {
     const previous = state.data;
     if (!previous || snapshot.generated > previous.generated) {
       state.data = snapshot;
+      const keys = new Set(snapshot.articles.map(articleKey));
+      state.picked = new Set([...state.picked].filter(key => keys.has(key)));
       if (!snapshot.agencies.includes(state.pinned)) {
         state.pinned = snapshot.agencies.includes(DEFAULT_PINNED) ? DEFAULT_PINNED : snapshot.agencies[0];
       }
@@ -520,6 +607,24 @@ async function loadBriefing() {
 function init() {
   setZoom(Number(preference("mma_font_scale")));
   if (matchMedia("(max-width: 719px)").matches) byId("articleFilters").open = false;
+  byId("topicSelect").addEventListener("change", event => {
+    state.topic = event.target.value;
+    state.agency = "ALL";
+    updateStatus("");
+    render();
+  });
+  byId("briefingPeriod").value = state.briefingPeriod;
+  byId("briefingPeriod").addEventListener("change", event => {
+    state.briefingPeriod = event.target.value;
+    preference("mma_briefing_period", state.briefingPeriod);
+    updateStatus("");
+    render();
+  });
+  byId("clearPicks").addEventListener("click", () => {
+    state.picked.clear();
+    byId("briefingPeriod").focus();
+    syncPicks();
+  });
   document.querySelectorAll("[data-scale]").forEach(button => {
     button.addEventListener("click", () => setZoom(Number(button.dataset.scale)));
   });

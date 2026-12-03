@@ -35,6 +35,11 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SmartMMABriefing/1.0"
 DEFAULT_HOURS = 168
 KST = dt.timezone(dt.timedelta(hours=9))
 HQ = "병무청(본청·소속기관)"
+DEFENSE = "국방"
+DEFENSE_QUERIES = (
+    "국방부 국방정책", "전작권", "한미 연합훈련", "북핵 대화", "한반도 안보",
+    "군 항공 사고", "군 헬기 부품 낙하", "수리온 헬기 사고", "방위사업청", "군 장병 복지",
+)
 
 DEFAULT_URGENT_KEYWORDS = [
     "면탈", "오류", "지연", "불만", "사고", "논란", "항의",
@@ -47,7 +52,7 @@ MAJOR_PRESS_KEYWORDS = (
     "세계일보", "문화일보", "매일경제", "한국경제", "서울경제", "머니투데이", "아시아경제",
     "헤럴드경제", "파이낸셜뉴스", "이데일리", "노컷뉴스", "국방일보", "정책브리핑", "대한민국 정책브리핑",
     "강원일보", "강원도민일보", "부산일보", "국제신문", "매일신문", "영남일보", "광주일보", "전남일보",
-    "대전일보", "중도일보", "충청일보", "전북일보", "전북도민일보", "경남신문", "경남도민일보", "제민일보", "한라일보",
+    "대전일보", "중도일보", "충청일보", "전북일보", "전북도민일보", "경남신문", "경남도민일보", "경남도민신문", "제민일보", "한라일보",
 )
 
 AGENCIES: List[Dict[str, object]] = [
@@ -126,7 +131,7 @@ AGENCIES: List[Dict[str, object]] = [
     {
         "id": "gyeongnam",
         "name": "경남지방병무청",
-        "queries": ["경남지방병무청", "경남병무청"],
+        "queries": ["경남지방병무청", "경남병무청", "경남청장 병역진로설계", "찾아가는 병역진로설계"],
         "aliases": ["경남지방병무청", "경남병무청"],
     },
     {
@@ -183,7 +188,7 @@ PRESS_DOMAINS = {
     "imaeil.com": "매일신문", "yeongnam.com": "영남일보", "kwangju.co.kr": "광주일보",
     "jnilbo.com": "전남일보", "daejonilbo.com": "대전일보", "joongdo.co.kr": "중도일보",
     "ccdailynews.com": "충청일보", "jjan.kr": "전북일보", "domin.co.kr": "전북도민일보",
-    "knnews.co.kr": "경남신문", "gndomin.com": "경남도민일보", "jemin.com": "제민일보",
+    "knnews.co.kr": "경남신문", "gndomin.com": "경남도민신문", "idomin.com": "경남도민일보", "jemin.com": "제민일보",
     "ihalla.com": "한라일보",
 }
 UNKNOWN_PRESS = "언론사 미상"
@@ -220,6 +225,19 @@ BRIEFING_TOPIC = re.compile(
     r"|입영\s*(?:판정검사|지원|기피|거부|장병)|현역\s*(?:입영|입대)|기술\s*행정병|대체\s*복무|징병\s*검사"
     r"|동원\s*(?:훈련|소집)|동반\s*입대병|전문\s*연구\s*요원|산업\s*기능\s*요원"
     r"|국군\s*체육\s*부대|나라\s*사랑\s*카드|과학\s*기술\s*병"
+)
+DEFENSE_TOPIC = re.compile(
+    r"전작권|전시\s*작전통제권|연합\s*지휘구조|국방\s*(?:정책|개혁|예산|장관|부)|방위\s*사업청"
+    r"|합동\s*참모본부|한[·\s-]*미\s*(?:연합|군사|국방)|연합\s*(?:훈련|군사연습)"
+    r"|북핵|한반도\s*(?:안보|비핵화)|북한[^.!?]{0,24}(?:비핵화|핵협상|핵 협상|도발|미사일)|북[·\s-]*미\s*(?:대화|정상회담|협상)"
+    r"|(?:육군|해군|공군|해병대|군용|군|수리온)\s*[^.!?]{0,10}(?:헬기|항공기|군용기|함정|전투기)"
+    r"|(?:군\s*)?장병\s*(?:복지|급식|안전)|군\s*(?:복무환경|인권|사망사고)"
+)
+DEFENSE_NOISE = re.compile(r"\b(?:테마주|관련주|주가전망|주가 전망|종목 마감|증시 마감)\b")
+DEFENSE_PLACE = re.compile(r"국방\s*부\s*(?:청사\s*)?(?:인근|앞|부근|맞은편|주변|입구)")
+OFFICE_SHORT_TITLE = (
+    ("경남지방병무청", re.compile(r"(?<!\w)경남\s*청(?:장)?")),
+    ("대구·경북지방병무청", re.compile(r"(?<!\w)경북\s*청(?:장)?")),
 )
 EXCERPT_BREAK = re.compile(r"\.{2,}|…+|(?<=[.!?])\s+")
 PHOTO_CAPTION = re.compile(r"기사\s*내용과\s*(?:직접적인\s*)?관련(?:이\s*없는|은\s*없음)\s*(?:사진|이미지)[.!?]?")
@@ -298,6 +316,13 @@ def is_relevant_article(title: str, summary: str) -> bool:
                for context in (article_context(title), lead))
 
 
+def is_defense_article(title: str, summary: str) -> bool:
+    headline = DEFENSE_PLACE.sub(" ", article_context(title))
+    lead = EXCERPT_BREAK.split(PHOTO_CAPTION.split(article_context(summary), maxsplit=1)[-1].strip(" .…"), maxsplit=1)[0]
+    return not DEFENSE_NOISE.search(headline) and bool(DEFENSE_TOPIC.search(headline) or
+                                                     DEFENSE_TOPIC.search(DEFENSE_PLACE.sub(" ", lead)))
+
+
 def safe_url(value: object) -> str:
     if not isinstance(value, str) or len(value) > 4096:
         return ""
@@ -336,9 +361,11 @@ def url_host(link: str) -> str:
 
 def resolve_press(name: str, host: str = "") -> str:
     name = " ".join(unicodedata.normalize("NFKC", name).split())
+    if name.lower().startswith(("http://", "https://")):
+        name = url_host(safe_url(name))
     origin = (host or name).casefold().strip(".")
     if origin in PORTALS:
-        origin = ""
+        origin = name.casefold().strip(".")
     while origin:
         if origin in PRESS_DOMAINS:
             return PRESS_DOMAINS[origin]
@@ -354,6 +381,12 @@ def resolve_press(name: str, host: str = "") -> str:
 
 def is_major_press(press: str) -> bool:
     return resolve_press(press) in MAJOR_PRESS_KEYWORDS
+
+
+def related_publishers(values: object, press: str) -> List[str]:
+    if not isinstance(values, list):
+        return []
+    return sorted({name for value in values if (name := resolve_press(public_text(value))) not in (press, UNKNOWN_PRESS)})
 
 
 def parse_pub_date(date_str: object, tz_kst: dt.timezone) -> Optional[dt.datetime]:
@@ -375,8 +408,21 @@ def classify_agency(title: str, summary: str) -> str:
             return matches[0]
         if matches:
             return HQ
+    context = article_context(title)
+    if BRIEFING_TOPIC.search(context):
+        for agency, pattern in OFFICE_SHORT_TITLE:
+            if pattern.search(context):
+                return agency
     # 검색어는 수집 범위를 넓히는 용도다. 제목·요약에서 확인되는 명칭만 분류에 사용한다.
     return HQ
+
+
+def article_group(title: str, summary: str, *, include_defense: bool = False) -> Optional[str]:
+    if is_relevant_article(title, summary):
+        return classify_agency(title, summary)
+    if include_defense and is_defense_article(title, summary):
+        return DEFENSE
+    return None
 
 
 def detect_urgent_keywords(title: str, summary: str) -> List[str]:
@@ -413,8 +459,8 @@ def is_similar_title(title_a: str, title_b: str) -> bool:
     tokens_a, tokens_b = headline_tokens(title_a), headline_tokens(title_b)
     if not tokens_a or not tokens_b:
         return False
-    if tokens_a == tokens_b:
-        return len(tokens_a) >= 3 and sum(map(len, tokens_a)) >= 10
+    if "".join(tokens_a) == "".join(tokens_b):
+        return max(len(tokens_a), len(tokens_b)) >= 3 and sum(map(len, tokens_a)) >= 10
     numbers_a = NUMBER_PATTERN.findall(unicodedata.normalize("NFKC", title_a))
     numbers_b = NUMBER_PATTERN.findall(unicodedata.normalize("NFKC", title_b))
     if {"".join(n.split()) for n in numbers_a} != {"".join(n.split()) for n in numbers_b}:
@@ -442,7 +488,9 @@ def merge_articles(first: NewsArticle, second: NewsArticle) -> NewsArticle:
     hits = set(first.urgent_hits or detect_urgent_keywords(first.title, first.summary))
     hits.update(second.urgent_hits or detect_urgent_keywords(second.title, second.summary))
     agency = first.agency
-    if agency == HQ or (second.agency != HQ and second.agency != first.agency):
+    if agency == DEFENSE or second.agency == DEFENSE:
+        agency = second.agency if agency == DEFENSE else agency
+    elif agency == HQ or (second.agency != HQ and second.agency != first.agency):
         agency = classify_agency(first.title, second.title + " " + first.summary + " " + second.summary)
     links = tuple(sorted({second.link, *first.alternate_links, *second.alternate_links} - {first.link, ""}))
     return replace(
@@ -458,10 +506,8 @@ def article_links(article: NewsArticle) -> set:
 
 def deduplicate_articles(articles: Sequence[NewsArticle]) -> List[NewsArticle]:
     ordered = sorted(
-        (replace(article, press=resolve_press(article.press), related_press=sorted({
-            p for press in article.related_press
-            if (p := resolve_press(press)) not in (resolve_press(article.press), UNKNOWN_PRESS)
-        })) for article in articles),
+        (replace(article, press=resolve_press(article.press),
+                 related_press=related_publishers(article.related_press, resolve_press(article.press))) for article in articles),
         key=representative_key, reverse=True,
     )
     # 먼저 동일 URL 및 같은 네이버 기사에 딸린 원문 링크를 묶는다.
@@ -487,7 +533,7 @@ def deduplicate_articles(articles: Sequence[NewsArticle]) -> List[NewsArticle]:
     for article in sorted(groups.values(), key=representative_key, reverse=True):
         for index, existing in enumerate(result):
             same_agency = existing.agency == article.agency
-            one_unclassified = HQ in (existing.agency, article.agency)
+            one_unclassified = HQ in (existing.agency, article.agency) and DEFENSE not in (existing.agency, article.agency)
             same_headline = headline_tokens(existing.title) == headline_tokens(article.title)
             if (same_agency or (one_unclassified and same_headline)) and (
                 abs(existing.published_at - article.published_at) <= dt.timedelta(hours=36)
@@ -527,7 +573,7 @@ def http_get(url: str, headers: Optional[Dict[str, str]] = None) -> bytes:
     raise AssertionError("요청 재시도 종료")
 
 
-def fetch_google_rss(query: str, cutoff: dt.datetime, now: dt.datetime) -> List[NewsArticle]:
+def fetch_google_rss(query: str, cutoff: dt.datetime, now: dt.datetime, *, include_defense: bool = False) -> List[NewsArticle]:
     params = urllib.parse.urlencode({"q": query, "hl": "ko", "gl": "KR", "ceid": "KR:ko"})
     root = ET.fromstring(http_get(f"https://news.google.com/rss/search?{params}"))
     channel = root.find("channel")
@@ -555,17 +601,19 @@ def fetch_google_rss(query: str, cutoff: dt.datetime, now: dt.datetime) -> List[
                 summary = ""
         title = article_text(title)
         summary = article_summary(title, summary)
-        if not title or not is_relevant_article(title, summary):
+        group = article_group(title, summary, include_defense=include_defense)
+        if not title or group is None:
             continue
         items.append(NewsArticle(
             title, link, resolve_press(source_name, url_host(source_url) or url_host(link)),
-            pub_dt, summary, classify_agency(title, summary), "구글 뉴스 RSS",
+            pub_dt, summary, group, "구글 뉴스 RSS",
         ))
     return items
 
 
 def fetch_naver_api(
     query: str, cutoff: dt.datetime, now: dt.datetime, client_id: str, client_secret: str,
+    *, include_defense: bool = False,
 ) -> List[NewsArticle]:
     params = urllib.parse.urlencode({"query": query, "display": 30, "start": 1, "sort": "date", "format": "json"})
     headers = {"X-NCP-APIGW-API-KEY-ID": client_id, "X-NCP-APIGW-API-KEY": client_secret}
@@ -582,11 +630,12 @@ def fetch_naver_api(
         portal = safe_url(entry.get("link"))
         link = original or portal
         pub_dt = parse_pub_date(entry.get("pubDate"), KST)
-        if not title or not link or not pub_dt or not cutoff <= pub_dt <= now or not is_relevant_article(title, summary):
+        group = article_group(title, summary, include_defense=include_defense)
+        if not title or not link or not pub_dt or not cutoff <= pub_dt <= now or group is None:
             continue
         items.append(NewsArticle(
             title, link, resolve_press("", url_host(link)), pub_dt, summary,
-            classify_agency(title, summary), "NAVER API HUB",
+            group, "NAVER API HUB",
             alternate_links=(portal,) if portal and portal != link else (),
         ))
     return items
@@ -604,6 +653,7 @@ def serialize_article(article: NewsArticle) -> dict:
         "date_key": article.published_at.strftime("%Y-%m-%d"),
         "summary": article.summary,
         "agency": article.agency,
+        "category": "defense" if article.agency == DEFENSE else "mma",
         "source_channel": article.source_channel,
         "urgent_hits": article.urgent_hits or detect_urgent_keywords(article.title, article.summary),
         "is_major": is_major_press(article.press),
@@ -632,13 +682,13 @@ def read_previous(path: Path, cutoff: dt.datetime, now: dt.datetime) -> List[New
         if not link or not title or not cutoff <= published <= now:
             continue
         summary = article_summary(title, row.get("summary"))
-        if not is_relevant_article(title, summary):
+        group = article_group(title, summary, include_defense=row.get("category") == "defense" or row.get("agency") == DEFENSE)
+        if group is None:
             continue
-        presses = row.get("related_press")
+        press = resolve_press(public_text(row.get("press")), url_host(link))
         items.append(NewsArticle(
-            title, link, resolve_press(public_text(row.get("press")), url_host(link)),
-            published, summary, classify_agency(title, summary), public_text(row.get("source_channel")),
-            related_press=[public_text(p) for p in presses] if isinstance(presses, list) else [],
+            title, link, press, published, summary, group, public_text(row.get("source_channel")),
+            related_press=related_publishers(row.get("related_press"), press),
         ))
     return items
 
@@ -701,17 +751,20 @@ def check_public_files(output_path: Path, credentials: Sequence[str], *, redact:
         for row in articles:
             title = article_text(row["title"])
             summary = article_summary(title, row.get("summary"))
-            if not title or not is_relevant_article(title, summary):
+            group = article_group(title, summary, include_defense=row.get("category") == "defense" or row.get("agency") == DEFENSE)
+            if not title or group is None:
                 continue
-            clean = {**row, "title": title, "summary": summary}
-            for key in ("press", "press_display"):
-                if isinstance(clean.get(key), str):
-                    clean[key] = PRIVATE_TEXT.sub("[가림]", clean[key])
-            if PLACE_REFERENCE.search(row["title"]) or PLACE_REFERENCE.search(str(row.get("summary", ""))):
-                clean["agency"] = classify_agency(title, summary)
+            press = resolve_press(public_text(row.get("press")), url_host(row["link"]))
+            related = related_publishers(row.get("related_press"), press)
+            clean = {
+                **row, "title": title, "summary": summary, "agency": group,
+                "category": "defense" if group == DEFENSE else "mma", "press": press, "related_press": related,
+                "press_display": f"{press} 외 {len(related)}곳" if related else press,
+                "is_major": is_major_press(press),
+            }
             prepared.append(clean)
         if not prepared:
-            raise SystemExit("공개할 수 있는 병무 관련 기사가 없습니다. 기존 자료는 유지합니다.")
+            raise SystemExit("공개할 수 있는 병무·국방 기사가 없습니다. 기존 자료는 유지합니다.")
         if prepared != articles:
             snapshot["articles"] = prepared
             write_snapshot(output_path, snapshot)
@@ -725,14 +778,16 @@ def collect_and_write(output_path: Path, hours_lookback: int = DEFAULT_HOURS) ->
 
     days = max(1, (hours_lookback + 23) // 24)
     queries = list(dict.fromkeys(q for agency in AGENCIES for q in agency["queries"]))
-    jobs = [(fetch_google_rss, f"{q} when:{days}d", ()) for q in queries]
+    topics = [(query, False) for query in queries] + [(query, True) for query in DEFENSE_QUERIES]
+    jobs = [(fetch_google_rss, f"{query} when:{days}d", (), defense) for query, defense in topics]
     if all(credentials):
-        jobs.extend((fetch_naver_api, q, credentials) for q in queries)
+        jobs.extend((fetch_naver_api, query, credentials, defense) for query, defense in topics)
 
     collected = []
     errors = 0
     with ThreadPoolExecutor(max_workers=8) as pool:
-        requests = [pool.submit(fetch, query, cutoff, now, *args) for fetch, query, args in jobs]
+        requests = [pool.submit(fetch, query, cutoff, now, *args, include_defense=defense)
+                    for fetch, query, args, defense in jobs]
         for request in requests:
             try:
                 collected.extend(request.result())

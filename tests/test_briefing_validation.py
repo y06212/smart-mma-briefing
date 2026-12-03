@@ -286,6 +286,7 @@ class SnapshotTests(unittest.TestCase):
         self.enterContext(patch.object(briefing, "AGENCIES", [
             {"name": briefing.HQ, "queries": ["정상", "오류"]},
         ]))
+        self.enterContext(patch.object(briefing, "DEFENSE_QUERIES", ()))
         self.enterContext(contextlib.redirect_stdout(self.output))
 
     def test_total_failure_or_empty_result_preserves_previous_bytes(self):
@@ -356,6 +357,65 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual("상담 일정 발표.", article["summary"])
         self.assertEqual(good["link"], article["link"])
         self.assertEqual(snapshot["generated_at"], prepared["generated_at"])
+
+
+class DefenseNewsTests(unittest.TestCase):
+    def test_press_domains_and_short_office_name_in_context(self):
+        self.assertEqual("경남도민신문", briefing.resolve_press("경남도민일보", "www.gndomin.com"))
+        self.assertEqual("경남도민신문", briefing.resolve_press("gndomin.com", "news.google.com"))
+        self.assertEqual("경남도민일보", briefing.resolve_press("", "www.idomin.com"))
+        title = "경남청장, 효암고 찾아가는 병역진로설계 현장 방문"
+        self.assertEqual("경남지방병무청", briefing.article_group(title, "", include_defense=True))
+        self.assertIsNone(briefing.article_group("경남청장, 횡단보도 질서 캠페인", "", include_defense=True))
+        self.assertEqual("대구·경북지방병무청", briefing.article_group("경북청, 병역판정검사 휴무 안내", ""))
+
+    def test_defense_topics_exclude_place_names_and_stock_news(self):
+        for title in (
+            "김정은 국빈 방중에 북핵 해결과 대화 재개 협력",
+            "한미 전작권 전환 방안 검토",
+            "육군 수리온 헬기 부품 떨어져 사고 조사",
+        ):
+            self.assertEqual(briefing.DEFENSE, briefing.article_group(title, "", include_defense=True))
+            self.assertIsNone(briefing.article_group(title, ""))
+        self.assertIsNone(briefing.article_group("국방부 인근 신축 아파트 분양", "", include_defense=True))
+        self.assertIsNone(briefing.article_group("방위사업청 관련주 급등", "", include_defense=True))
+        self.assertIsNone(briefing.article_group("일반 교통사고 2명 부상", "", include_defense=True))
+        self.assertEqual("강원지방병무청", briefing.article_group(
+            "강원지방병무청 병역판정검사 공지", "국방부 협의 내용", include_defense=True))
+
+    def test_google_and_naver_classify_defense_and_preserve_agency_categories(self):
+        date = dt.datetime(2026, 12, 2, 20, tzinfo=briefing.KST)
+        cutoff = date - dt.timedelta(days=1)
+        row = {"title": "정부, 전작권 전환 검토", "pubDate": "Wed, 02 Dec 2026 10:00:00 GMT",
+               "originallink": "https://www.hani.co.kr/articles/17"}
+        rss = f'<rss><channel><item><title>{row["title"]}</title><link>{row["originallink"]}</link><pubDate>{row["pubDate"]}</pubDate></item></channel></rss>'
+        with patch.object(briefing, "http_get", return_value=rss.encode()):
+            article, = briefing.fetch_google_rss("전작권", cutoff, date, include_defense=True)
+        self.assertEqual("defense", briefing.serialize_article(article)["category"])
+        with patch.object(briefing, "http_get", return_value=json.dumps({"items": [row]}).encode()):
+            article, = briefing.fetch_naver_api("전작권", cutoff, date, "dummy-id", "dummy-secret", include_defense=True)
+        self.assertEqual("한겨레", article.press)
+        self.assertEqual(briefing.DEFENSE, article.agency)
+
+    def test_duplicate_keeps_mma_group_when_one_version_has_agency_context(self):
+        date = dt.datetime(2026, 12, 2, 16, tzinfo=briefing.KST)
+        defense = briefing.NewsArticle("장병 복지 지원", "https://news.example/1", "한겨레", date,
+                                       "국방부 장병 복지 정책", briefing.DEFENSE, "구글 뉴스 RSS")
+        mma = briefing.replace(defense, press="지역신문", agency="경남지방병무청", title="경남지방병무청 장병 복지 지원")
+        merged, = briefing.deduplicate_articles([defense, mma])
+        self.assertEqual("경남지방병무청", merged.agency)
+        self.assertEqual("한겨레", merged.press)
+
+    def test_local_article_from_two_providers_keeps_the_original_link(self):
+        date = dt.datetime(2026, 12, 2, 18, 12, tzinfo=briefing.KST)
+        original = briefing.NewsArticle("경남 병무청 장, 효암고 ‘찾아가는 병역진로설계’ 현장 방문",
+                                       "https://www.gndomin.com/news/17", "경남도민신문", date, "",
+                                       "경남지방병무청", "NAVER API HUB")
+        rss = briefing.replace(original, title="경남병무청장, 효암고 '찾아가는 병역진로설계' 현장 방문",
+                               link="https://news.google.com/rss/articles/sample", source_channel="구글 뉴스 RSS")
+        merged, = briefing.deduplicate_articles([rss, original])
+        self.assertEqual(original.link, merged.link)
+        self.assertEqual("경남도민신문", merged.press_display)
 
 
 if __name__ == "__main__":

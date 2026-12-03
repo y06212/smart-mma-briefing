@@ -62,14 +62,22 @@ body {
 .brand-sub { word-break: keep-all; font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
 
 /* 글자 크기 조절 (접근성) */
-.a11y-tools { display: flex; align-items: center; gap: 4px; }
+.a11y-tools { display: flex; align-items: center; flex-wrap: wrap; }
 .a11y-label { font-size: 0.78rem; color: var(--muted); margin-right: 4px; }
 .zoom-btn {
-  min-width: 44px; min-height: 44px; padding: 0 8px;
-  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px;
-  color: var(--text); font-size: 0.82rem; font-weight: 700; cursor: pointer;
+  display: grid; place-items: center; position: relative; isolation: isolate;
+  width: 44px; height: 44px; padding: 0; border: 0; background: transparent;
+  color: var(--text); font-size: clamp(12px, .78rem, 14px); font-weight: 700; cursor: pointer;
 }
-.zoom-btn:hover { background: var(--primary-soft); border-color: var(--primary-dark); color: var(--primary-dark); }
+.zoom-btn::before {
+  content: ""; position: absolute; inset: 6px 5px; z-index: -1;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 5px;
+  pointer-events: none;
+}
+.zoom-btn:hover, .zoom-btn[aria-pressed="true"] { color: var(--navy); }
+.zoom-btn:hover::before, .zoom-btn[aria-pressed="true"]::before {
+  background: var(--primary-soft); border-color: var(--navy);
+}
 
 /* 표준 밑줄 탭 */
 .nav-tabs {
@@ -104,6 +112,9 @@ body {
 .kpi-card.danger .kpi-value { color: var(--danger); }
 
 /* 표준 검색·필터 박스 */
+.topic-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }
+.topic-bar label { color: var(--navy); font-size: .9rem; font-weight: 700; }
+.topic-bar select { width: auto; min-width: 12rem; max-width: 100%; }
 .filter-box {
   background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
   padding: 16px; margin-bottom: 16px;
@@ -198,8 +209,6 @@ select, input[type="search"] {
 [role="tab"], button, select, input, textarea { font-family: inherit; }
 .brand, .field, .article-card, .stat-card, .card-head > * { min-width: 0; }
 .nav-tab { flex: 0 1 auto; }
-.a11y-tools { flex-wrap: wrap; }
-.zoom-btn[aria-pressed="true"] { color: var(--navy); border-color: var(--navy); background: var(--primary-soft); }
 .chip[aria-pressed="true"] { font-weight: 800; }
 .agency-mobile { display: none; }
 .filter-grid > button { align-self: end; }
@@ -224,8 +233,14 @@ select, input[type="search"] {
 .headline-title a { text-decoration: underline; text-decoration-color: #9aa9be; text-underline-offset: .22em; }
 .headline-title a:hover { text-decoration-color: currentColor; }
 .headline-excerpt { margin: 7px 0 0; font-size: .875rem; color: var(--text-sub); }
+.article-choice { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; margin-top: 5px; color: var(--navy); font-size: .85rem; cursor: pointer; }
+.article-choice input { width: 18px; height: 18px; margin: 0; accent-color: var(--primary-dark); }
 .headline-empty { margin: 14px 0 0; color: var(--muted); }
 .today-actions { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; }
+.briefing-range { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.briefing-range label { margin: 0; }
+.briefing-range select { width: auto; max-width: 100%; }
+.briefing-selection { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-top: 8px; }
 .today-count { margin: 0; color: var(--navy); font-size: .9rem; font-weight: 700; }
 .today-count:empty { display: none; }
 .report-actions { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -277,7 +292,8 @@ dialog textarea { display: block; width: 100%; margin-bottom: 12px; padding: 8px
   .print-report h1 { margin: 0 0 8pt; font-size: 19pt; }
   .print-report header { border-bottom: 2px solid #000; padding-bottom: 8pt; margin-bottom: 12pt; break-after: avoid; }
   .print-report header p { margin: 3pt 0; }
+  .print-topic { margin: 0 0 8pt; break-after: avoid; font-size: 14pt; }
   .print-article { border-bottom: 1px solid #bbb; margin-bottom: 9pt; padding-bottom: 9pt; break-inside: avoid; }
-  .print-article h2 { font-size: 12pt; margin: 0 0 3pt; break-after: avoid; }
+  .print-article h3 { font-size: 12pt; margin: 0 0 3pt; break-after: avoid; }
   .print-article p { margin: 3pt 0; orphans: 2; widows: 2; }
 }
