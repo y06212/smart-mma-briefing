@@ -14,9 +14,13 @@ import datetime as dt
 import email.utils
 import html
 import http.client
+import ipaddress
 import json
+import math
 import os
 import re
+import socket
+import ssl
 import tempfile
 import time
 import unicodedata
@@ -26,11 +30,21 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 REQUEST_TIMEOUT = 8
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+ARTICLE_TIMEOUT = 5
+ARTICLE_SOCKET_TIMEOUT = 2
+ARTICLE_REDIRECTS = 4
+GOOGLE_RSS = "구글 뉴스 RSS"
+NAVER_API = "NAVER API HUB"
+URL_YEAR = re.compile(r"/(19[0-9]{2}|20[0-9]{2})(?=/)")
+URL_DATE = re.compile(r"(?<![0-9])((?:19|20)[0-9]{2})([-_./]?)([0-9]{2})\2([0-9]{2})(?![0-9])")
+URL_DATE_KEYS = {"date", "pubdate", "publishdate", "published", "yyyymmdd", "ymd", "id", "aid", "articleid", "idxno", "newsid", "ud"}
+PUBLISHED_LABEL = re.compile(r"(?<!\w)입력\s*[:：]?\s*(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})(?!\d)")
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SmartMMABriefing/1.0"
 DEFAULT_HOURS = 168
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -271,6 +285,7 @@ class NewsArticle:
     related_press: List[str] = field(default_factory=list)
     urgent_hits: List[str] = field(default_factory=list)
     alternate_links: Tuple[str, ...] = ()
+    publication_verified: bool = False
 
     @property
     def press_display(self) -> str:
@@ -357,6 +372,24 @@ def safe_url(value: object) -> str:
 
 def url_host(link: str) -> str:
     return (urllib.parse.urlsplit(link).hostname or "").lower().rstrip(".")
+
+
+def has_archive_date(link: str, cutoff: dt.datetime) -> bool:
+    url = urllib.parse.urlsplit(link)
+    path = urllib.parse.unquote(url.path)
+    first_day = cutoff.astimezone(KST).date()
+    if any(int(year) < first_day.year for year in URL_YEAR.findall(path)):
+        return True
+    date_values = [path]
+    date_values.extend(value for key, value in urllib.parse.parse_qsl(url.query) if key.lower() in URL_DATE_KEYS)
+    for value in date_values:
+        for year, _, month, day in URL_DATE.findall(value):
+            try:
+                if dt.date(int(year), int(month), int(day)) < first_day:
+                    return True
+            except ValueError:
+                continue
+    return False
 
 
 def resolve_press(name: str, host: str = "") -> str:
@@ -573,7 +606,220 @@ def http_get(url: str, headers: Optional[Dict[str, str]] = None) -> bytes:
     raise AssertionError("요청 재시도 종료")
 
 
+def article_socket_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("기사 원문 조회 시간 초과")
+    return min(remaining, ARTICLE_SOCKET_TIMEOUT)
+
+
+def public_article_address(host: str, port: int) -> str:
+    addresses = [entry[4][0] for entry in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    for address in addresses:
+        ip = ipaddress.ip_address(address)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            raise ValueError("공개 인터넷 주소가 아닙니다.")
+    if not addresses:
+        raise ValueError("기사 주소를 확인할 수 없습니다.")
+    return min(addresses, key=lambda address: ":" in address)
+
+
+def article_http(link: str, deadline: float, data: Optional[bytes] = None) -> Tuple[int, str, str]:
+    url = urllib.parse.urlsplit(link)
+    port = 443 if url.scheme == "https" else 80
+    if not safe_url(link) or url.port not in (None, port):
+        raise ValueError("허용되지 않은 기사 주소")
+    host = url.hostname.encode("idna").decode("ascii")
+    address = public_article_address(host, port)
+    target = urllib.parse.urlunsplit(("", "", url.path or "/", url.query, ""))
+    target = urllib.parse.quote(target, safe="/%?:@!$&'()*+,;=[]")
+    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+    if data is not None:
+        headers.update({"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                        "Referer": "https://news.google.com/"})
+
+    # 검증한 IP로 직접 연결해 DNS 재조회나 환경 프록시를 피하고 TLS는 원래 호스트를 검증한다.
+    connection = http.client.HTTPConnection(host, port)
+    with socket.create_connection((address, port), timeout=article_socket_timeout(deadline)) as tcp:
+        stream = tcp
+        try:
+            if url.scheme == "https":
+                tcp.settimeout(article_socket_timeout(deadline))
+                stream = ssl.create_default_context().wrap_socket(tcp, server_hostname=host)
+            # HTTPS에서도 443을 기본 포트로 취급해 Host 헤더의 불필요한 포트를 생략한다.
+            connection.default_port = port
+            connection.sock = stream
+            stream.settimeout(article_socket_timeout(deadline))
+            connection.request("POST" if data is not None else "GET", target, body=data, headers=headers)
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    return response.status, response.getheader("Location", ""), ""
+                if data is None and response.headers.get_content_type() not in {"text/html", "application/xhtml+xml"}:
+                    return response.status, "", ""
+                body = bytearray()
+                while len(body) < MAX_RESPONSE_BYTES:
+                    stream.settimeout(article_socket_timeout(deadline))
+                    chunk = response.read1(min(65536, MAX_RESPONSE_BYTES - len(body)))
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+                charset = response.headers.get_content_charset() or "utf-8"
+                try:
+                    content = body.decode(charset, errors="replace")
+                except LookupError:
+                    content = body.decode("utf-8", errors="replace")
+                return response.status, "", content
+        finally:
+            connection.close()
+
+
+class PublicationMetadata(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.published_times: List[str] = []
+        self.structured_data: List[str] = []
+        self.text: List[str] = []
+        self.hidden_tag = ""
+        self.json_ld = False
+        self.google_request: Optional[Tuple[str, int, str]] = None
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == "meta" and (fields.get("property") or fields.get("name") or "").lower() == "article:published_time":
+            self.published_times.append(fields.get("content") or "")
+        if tag in {"script", "style", "noscript"}:
+            self.hidden_tag = tag
+            self.json_ld = tag == "script" and (fields.get("type") or "").split(";")[0].strip().lower() == "application/ld+json"
+        article_id = fields.get("data-n-a-id") or ""
+        stamp = fields.get("data-n-a-ts") or ""
+        signature = fields.get("data-n-a-sg") or ""
+        if (article_id and re.fullmatch(r"[\w-]{1,2048}", article_id, re.ASCII) and re.fullmatch(r"[0-9]{1,12}", stamp)
+                and re.fullmatch(r"[\w-]{1,256}", signature, re.ASCII)):
+            self.google_request = article_id, int(stamp), signature
+
+    def handle_endtag(self, tag):
+        if tag == self.hidden_tag:
+            self.hidden_tag = ""
+            self.json_ld = False
+
+    def handle_data(self, data):
+        if self.json_ld:
+            self.structured_data.append(data)
+        elif not self.hidden_tag:
+            self.text.append(data)
+
+
+def json_ld_dates(node: object):
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, list):
+            pending.extend(reversed(current))
+        elif isinstance(current, dict):
+            types = current.get("@type", [])
+            types = [types] if isinstance(types, str) else types
+            if isinstance(types, list) and (not types or any(
+                isinstance(item, str) and (item.endswith("Article") or item.endswith("BlogPosting")) for item in types
+            )):
+                yield current.get("datePublished")
+            for key in ("@graph", "mainEntity"):
+                if key in current:
+                    pending.append(current[key])
+
+
+def parse_original_published(metadata: PublicationMetadata) -> dt.date | dt.datetime | None:
+    def parse_iso(value: object) -> dt.date | dt.datetime | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            value = value.strip()
+            if len(value) == 10:
+                return dt.date.fromisoformat(value)
+            date = dt.datetime.fromisoformat(value)
+            return (date if date.tzinfo else date.replace(tzinfo=KST)).astimezone(KST)
+        except (ValueError, OverflowError):
+            return None
+
+    for value in metadata.published_times:
+        if published := parse_iso(value):
+            return published
+    for script in metadata.structured_data:
+        try:
+            data = json.loads(script)
+        except (ValueError, RecursionError):
+            continue
+        for value in json_ld_dates(data):
+            if published := parse_iso(value):
+                return published
+    for match in PUBLISHED_LABEL.finditer(" ".join(metadata.text)):
+        try:
+            return dt.date(*map(int, match.groups()))
+        except ValueError:
+            continue
+    return None
+
+
+def google_publisher_link(metadata: PublicationMetadata, link: str, deadline: float) -> str:
+    # 일부 Google 뉴스 링크는 3xx 대신 중간 페이지를 제공한다. 공개 페이지 자체의 연결 요청을 사용한다.
+    if not metadata.google_request:
+        return ""
+    article_id, timestamp, signature = metadata.google_request
+    if urllib.parse.urlsplit(link).path.rsplit("/", 1)[-1] != article_id:
+        return ""
+    locale = [["ko-KR", "KR", ["FINANCE_TOP_INDICES", "WEB_TEST_1_0_0"], None, None, 1, 1, "KR:ko",
+               None, 180, None, None, None, None, None, 0, None, None, [1608992183, 723341000]],
+              "ko-KR", "KR", 1, [2, 3, 4, 8], 1, 0, "655000234", 0, 0, None, 0]
+    request = ["garturlreq", locale, article_id, timestamp, signature]
+    body = urllib.parse.urlencode({"f.req": json.dumps([[["Fbv4je", json.dumps(request), None, "generic"]]])}).encode()
+    status, _, response = article_http(
+        "https://news.google.com/_/DotsSplashUi/data/batchexecute?rpcids=Fbv4je&hl=ko", deadline, body)
+    if status == 200:
+        for line in response.splitlines():
+            if not line.startswith("[["):
+                continue
+            for message in json.loads(line):
+                if isinstance(message, list) and message[:2] == ["wrb.fr", "Fbv4je"] and len(message) > 2:
+                    result = json.loads(message[2])
+                    if isinstance(result, list) and len(result) > 1 and result[0] == "garturlres":
+                        return safe_url(result[1])
+    return ""
+
+
+def read_original_publication(link: str, cutoff: dt.datetime) -> Tuple[str, dt.date | dt.datetime | None]:
+    deadline = time.monotonic() + ARTICLE_TIMEOUT
+    visited = set()
+    resolved = link
+    try:
+        for _ in range(ARTICLE_REDIRECTS + 1):
+            if resolved in visited or has_archive_date(resolved, cutoff):
+                break
+            visited.add(resolved)
+            status, location, body = article_http(resolved, deadline)
+            if status in {301, 302, 303, 307, 308} and location:
+                next_link = safe_url(urllib.parse.urljoin(resolved, location))
+            elif status == 200 and body:
+                metadata = PublicationMetadata()
+                metadata.feed(body)
+                metadata.close()
+                if url_host(resolved) != "news.google.com":
+                    return resolved, parse_original_published(metadata)
+                next_link = google_publisher_link(metadata, resolved, deadline)
+            else:
+                break
+            if not next_link:
+                break
+            resolved = next_link
+    except (OSError, http.client.HTTPException, TypeError, ValueError, RecursionError):
+        pass  # 조회 실패에는 기존 RSS 보도 시각을 사용한다.
+    return resolved, None
+
+
 def fetch_google_rss(query: str, cutoff: dt.datetime, now: dt.datetime, *, include_defense: bool = False) -> List[NewsArticle]:
+    days = max(1, math.ceil((now - cutoff) / dt.timedelta(days=1)))
+    query = re.sub(r"(?i)(?<!\S)when:\S+", "", query).strip()
+    query = f"{query} when:{days}d"
     params = urllib.parse.urlencode({"q": query, "hl": "ko", "gl": "KR", "ceid": "KR:ko"})
     root = ET.fromstring(http_get(f"https://news.google.com/rss/search?{params}"))
     channel = root.find("channel")
@@ -584,7 +830,7 @@ def fetch_google_rss(query: str, cutoff: dt.datetime, now: dt.datetime, *, inclu
         raw_title = public_text(item.findtext("title", ""))
         link = safe_url(item.findtext("link", ""))
         pub_dt = parse_pub_date(item.findtext("pubDate", ""), KST)
-        if not raw_title or not link or not pub_dt or not cutoff <= pub_dt <= now:
+        if not raw_title or not link or not pub_dt or not cutoff <= pub_dt <= now or has_archive_date(link, cutoff):
             continue
         source = item.find("source")
         source_name = public_text(source.text) if source is not None else ""
@@ -606,7 +852,7 @@ def fetch_google_rss(query: str, cutoff: dt.datetime, now: dt.datetime, *, inclu
             continue
         items.append(NewsArticle(
             title, link, resolve_press(source_name, url_host(source_url) or url_host(link)),
-            pub_dt, summary, group, "구글 뉴스 RSS",
+            pub_dt, summary, group, GOOGLE_RSS,
         ))
     return items
 
@@ -631,11 +877,12 @@ def fetch_naver_api(
         link = original or portal
         pub_dt = parse_pub_date(entry.get("pubDate"), KST)
         group = article_group(title, summary, include_defense=include_defense)
-        if not title or not link or not pub_dt or not cutoff <= pub_dt <= now or group is None:
+        if (not title or not link or not pub_dt or not cutoff <= pub_dt <= now or group is None
+                or has_archive_date(link, cutoff)):
             continue
         items.append(NewsArticle(
             title, link, resolve_press("", url_host(link)), pub_dt, summary,
-            group, "NAVER API HUB",
+            group, NAVER_API,
             alternate_links=(portal,) if portal and portal != link else (),
         ))
     return items
@@ -655,9 +902,34 @@ def serialize_article(article: NewsArticle) -> dict:
         "agency": article.agency,
         "category": "defense" if article.agency == DEFENSE else "mma",
         "source_channel": article.source_channel,
+        **({"publication_verified": True} if article.publication_verified else {}),
         "urgent_hits": article.urgent_hits or detect_urgent_keywords(article.title, article.summary),
         "is_major": is_major_press(article.press),
     }
+
+
+def snapshot_article(row: object) -> Optional[NewsArticle]:
+    if not isinstance(row, dict):
+        return None
+    try:
+        published = dt.datetime.fromisoformat(row["published_at"])
+        published = (published if published.tzinfo else published.replace(tzinfo=KST)).astimezone(KST)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    link = safe_url(row.get("link"))
+    title = article_text(row.get("title"))
+    if not link or not title:
+        return None
+    summary = article_summary(title, row.get("summary"))
+    group = article_group(title, summary, include_defense=row.get("category") == "defense" or row.get("agency") == DEFENSE)
+    if group is None:
+        return None
+    press = resolve_press(public_text(row.get("press")), url_host(link))
+    return NewsArticle(
+        title, link, press, published, summary, group, public_text(row.get("source_channel")),
+        related_press=related_publishers(row.get("related_press"), press),
+        publication_verified=row.get("publication_verified") is True,
+    )
 
 
 def read_previous(path: Path, cutoff: dt.datetime, now: dt.datetime) -> List[NewsArticle]:
@@ -668,29 +940,46 @@ def read_previous(path: Path, cutoff: dt.datetime, now: dt.datetime) -> List[New
     rows = previous.get("articles") if isinstance(previous, dict) else None
     if not isinstance(rows, list):
         return []
-    items = []
-    for row in rows:
-        if not isinstance(row, dict):
+    return [article for row in rows if (article := snapshot_article(row)) and cutoff <= article.published_at <= now]
+
+
+def validate_publication_dates(
+    articles: Sequence[NewsArticle], cutoff: dt.datetime, now: dt.datetime,
+) -> List[Optional[NewsArticle]]:
+    # 중복 통합 전에 검사해야 RSS의 잘못된 시각이 네이버 기사나 기존 자료에 섞이지 않는다.
+    accepted = [article if not has_archive_date(article.link, cutoff) else None for article in articles]
+    trusted = {key: article for article in accepted if article and
+               (article.source_channel == NAVER_API or article.publication_verified) for key in article_links(article)}
+    pending: Dict[str, List[int]] = {}
+    for index, article in enumerate(accepted):
+        if not article or article.source_channel != GOOGLE_RSS or article.publication_verified:
             continue
-        try:
-            published = dt.datetime.fromisoformat(row["published_at"])
-            published = (published if published.tzinfo else published.replace(tzinfo=KST)).astimezone(KST)
-        except (KeyError, TypeError, ValueError):
-            continue
-        link = safe_url(row.get("link"))
-        title = article_text(row.get("title"))
-        if not link or not title or not cutoff <= published <= now:
-            continue
-        summary = article_summary(title, row.get("summary"))
-        group = article_group(title, summary, include_defense=row.get("category") == "defense" or row.get("agency") == DEFENSE)
-        if group is None:
-            continue
-        press = resolve_press(public_text(row.get("press")), url_host(link))
-        items.append(NewsArticle(
-            title, link, press, published, summary, group, public_text(row.get("source_channel")),
-            related_press=related_publishers(row.get("related_press"), press),
-        ))
-    return items
+        key = canonical_url(article.link)
+        if key in trusted:
+            accepted[index] = replace(article, published_at=trusted[key].published_at, publication_verified=True)
+        else:
+            pending.setdefault(key, []).append(index)
+
+    if pending:
+        first_day = cutoff.astimezone(KST).date()
+        last_day = now.astimezone(KST).date()
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            checks = {key: pool.submit(read_original_publication, articles[indices[0]].link, cutoff)
+                      for key, indices in pending.items()}
+            for key, indices in pending.items():
+                link, published = checks[key].result()
+                matched = trusted.get(canonical_url(link))
+                if matched and published is None:
+                    published = matched.published_at
+                for index in indices:
+                    if has_archive_date(link, cutoff):
+                        accepted[index] = None
+                    elif isinstance(published, dt.datetime):
+                        accepted[index] = (replace(articles[index], published_at=published, publication_verified=True)
+                                           if cutoff <= published <= now else None)
+                    elif published and not first_day <= published <= last_day:
+                        accepted[index] = None
+    return accepted
 
 
 def contains_credential(text: str, credentials: Sequence[str]) -> bool:
@@ -734,7 +1023,8 @@ def check_public_files(output_path: Path, credentials: Sequence[str], *, redact:
         articles = snapshot.get("articles") if isinstance(snapshot, dict) else None
         if not isinstance(agencies, list) or not agencies or not isinstance(articles, list) or not articles:
             raise ValueError("빈 브리핑")
-        dt.datetime.fromisoformat(snapshot["generated_at"])
+        generated = dt.datetime.fromisoformat(snapshot["generated_at"])
+        generated = (generated if generated.tzinfo else generated.replace(tzinfo=KST)).astimezone(KST)
         for row in articles:
             if not isinstance(row.get("title"), str) or not row["title"].strip() or not safe_url(row.get("link")):
                 raise ValueError("기사 필수 항목 오류")
@@ -747,22 +1037,13 @@ def check_public_files(output_path: Path, credentials: Sequence[str], *, redact:
             check_existing_credentials(file, credentials)
 
     if redact:
-        prepared = []
-        for row in articles:
-            title = article_text(row["title"])
-            summary = article_summary(title, row.get("summary"))
-            group = article_group(title, summary, include_defense=row.get("category") == "defense" or row.get("agency") == DEFENSE)
-            if not title or group is None:
-                continue
-            press = resolve_press(public_text(row.get("press")), url_host(row["link"]))
-            related = related_publishers(row.get("related_press"), press)
-            clean = {
-                **row, "title": title, "summary": summary, "agency": group,
-                "category": "defense" if group == DEFENSE else "mma", "press": press, "related_press": related,
-                "press_display": f"{press} 외 {len(related)}곳" if related else press,
-                "is_major": is_major_press(press),
-            }
-            prepared.append(clean)
+        hours = snapshot.get("hours_lookback", DEFAULT_HOURS)
+        hours = hours if type(hours) is int and 1 <= hours <= DEFAULT_HOURS else DEFAULT_HOURS
+        cutoff = generated - dt.timedelta(hours=hours)
+        rows_and_articles = [(row, item) for row in articles if (item := snapshot_article(row))
+                             and cutoff <= item.published_at <= generated]
+        checked = validate_publication_dates([item for _, item in rows_and_articles], cutoff, generated)
+        prepared = [{**row, **serialize_article(item)} for (row, _), item in zip(rows_and_articles, checked) if item]
         if not prepared:
             raise SystemExit("공개할 수 있는 병무·국방 기사가 없습니다. 기존 자료는 유지합니다.")
         if prepared != articles:
@@ -776,10 +1057,9 @@ def collect_and_write(output_path: Path, hours_lookback: int = DEFAULT_HOURS) ->
     credentials = naver_credentials()
     check_existing_credentials(output_path, credentials)
 
-    days = max(1, (hours_lookback + 23) // 24)
     queries = list(dict.fromkeys(q for agency in AGENCIES for q in agency["queries"]))
     topics = [(query, False) for query in queries] + [(query, True) for query in DEFENSE_QUERIES]
-    jobs = [(fetch_google_rss, f"{query} when:{days}d", (), defense) for query, defense in topics]
+    jobs = [(fetch_google_rss, query, (), defense) for query, defense in topics]
     if all(credentials):
         jobs.extend((fetch_naver_api, query, credentials, defense) for query, defense in topics)
 
@@ -803,7 +1083,11 @@ def collect_and_write(output_path: Path, hours_lookback: int = DEFAULT_HOURS) ->
         print(f"새 유효 기사가 없어 기존 자료를 유지했습니다. 수집 실패 요청 {errors}건")
         return None
 
-    deduped = deduplicate_articles([*filtered, *read_previous(output_path, cutoff, now)])
+    checked = validate_publication_dates([*filtered, *read_previous(output_path, cutoff, now)], cutoff, now)
+    if not any(checked[:len(filtered)]):
+        print(f"기간 내 새 기사가 없어 기존 자료를 유지했습니다. 수집 실패 요청 {errors}건")
+        return None
+    deduped = deduplicate_articles([article for article in checked if article])
     payload = {
         "generated_at": now.isoformat(),
         "generated_str": now.strftime("%Y-%m-%d %H:%M"),
