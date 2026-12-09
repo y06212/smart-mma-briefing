@@ -5,10 +5,12 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 import urllib.error
+import urllib.parse
 
 import collect_briefing as briefing
 
@@ -287,6 +289,7 @@ class SnapshotTests(unittest.TestCase):
             {"name": briefing.HQ, "queries": ["정상", "오류"]},
         ]))
         self.enterContext(patch.object(briefing, "DEFENSE_QUERIES", ()))
+        self.enterContext(patch.object(briefing, "read_original_publication", side_effect=lambda link, _: (link, None)))
         self.enterContext(contextlib.redirect_stdout(self.output))
 
     def test_total_failure_or_empty_result_preserves_previous_bytes(self):
@@ -327,6 +330,17 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.original, self.path.read_text(encoding="utf-8"))
         self.assertEqual([self.path], list(self.path.parent.iterdir()))
 
+    def test_collection_validates_previous_rss_alongside_new_articles(self):
+        fresh = briefing.replace(self.article, title="병무청 정책 발표", link="https://example.test/new",
+                                  source_channel=briefing.NAVER_API)
+        with patch.object(briefing, "naver_credentials", return_value=("mock-id", "mock-key")), \
+                patch.object(briefing, "fetch_naver_api", return_value=[fresh]), \
+                patch.object(briefing, "fetch_google_rss", return_value=[]), \
+                patch.object(briefing, "read_original_publication", return_value=(self.article.link, dt.date(2014, 10, 8))) as read:
+            result = briefing.collect_and_write(self.path)
+        read.assert_called_once()
+        self.assertEqual([fresh.link], [article["link"] for article in result["articles"]])
+
     def test_publish_check_blocks_invalid_snapshot_and_known_credentials_in_script(self):
         with self.assertRaises(SystemExit):
             briefing.check_public_files(self.path, ())
@@ -357,6 +371,123 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual("상담 일정 발표.", article["summary"])
         self.assertEqual(good["link"], article["link"])
         self.assertEqual(snapshot["generated_at"], prepared["generated_at"])
+
+
+class PublicationDateTests(unittest.TestCase):
+    now = dt.datetime(2026, 12, 7, 18, tzinfo=briefing.KST)
+    cutoff = now - dt.timedelta(days=7)
+    google = "https://news.google.com/rss/articles/exampleToken"
+    original = "https://news.jtbc.co.kr/article/NB10600174"
+    old_meta = '<meta content="2014-10-08T09:18:00+09:00" property="article:published_time">'
+
+    def article(self, link=None, channel=briefing.GOOGLE_RSS):
+        return briefing.NewsArticle("병무청, 군 지원자 개인정보 관리 허술", link or self.google, "JTBC",
+                                    self.now, "병무청 발표", briefing.HQ, channel)
+
+    def test_url_detects_archives_and_validates_calendar_dates(self):
+        for path in ("/2014/article", "/news/20141008.html", "/2014-10-08/story", "/2026/11/29/story",
+                     "/article?aid=20141008", "/%32%30%31%34/story"):
+            with self.subTest(path=path):
+                self.assertTrue(briefing.has_archive_date("https://example.test" + path, self.cutoff))
+        for path in ("/2026/story", "/2026/11/30/story", "/article/2014", "/20149999", "/1201410081",
+                     "/news?utm_source=20141008"):
+            with self.subTest(path=path):
+                self.assertFalse(briefing.has_archive_date("https://example.test" + path, self.cutoff))
+        new_year_cutoff = dt.datetime(2026, 12, 30, tzinfo=briefing.KST)
+        self.assertFalse(briefing.has_archive_date("https://example.test/2026/", new_year_cutoff))
+
+    def test_google_search_adds_or_replaces_period_and_filters_dated_url(self):
+        rss = ('<rss><channel><item><title>병무청 발표</title><link>https://example.test/20141008.html</link>'
+               '<pubDate>Mon, 07 Dec 2026 08:00:00 GMT</pubDate></item></channel></rss>').encode()
+        for query in ("병무청", "병무청 when:30d"):
+            with self.subTest(query=query), patch.object(briefing, "http_get", return_value=rss) as get:
+                self.assertEqual([], briefing.fetch_google_rss(query, self.cutoff, self.now))
+                url = urllib.parse.urlsplit(get.call_args.args[0])
+                self.assertEqual(["병무청 when:7d"], urllib.parse.parse_qs(url.query)["q"])
+
+    def test_naver_drops_archive_url_before_using_recent_api_date(self):
+        naver = {"items": [{"title": "병무청 공지", "originallink": "https://example.test/2014/story",
+                            "link": "https://n.news.naver.com/article/001/7", "pubDate": "Mon, 07 Dec 2026 08:00:00 GMT"}]}
+        with patch.object(briefing, "http_get", return_value=json.dumps(naver).encode()):
+            self.assertEqual([], briefing.fetch_naver_api("병무청", self.cutoff, self.now, "mock-id", "mock-key"))
+
+    def test_original_page_metadata_and_korean_input_date(self):
+        cases = [
+            (self.old_meta, dt.datetime(2014, 10, 8, 9, 18, tzinfo=briefing.KST)),
+            ('<script type="application/ld+json">{"@graph":[{"@type":"Organization"},'
+             '{"@type":"NewsArticle","dateModified":"2026-12-07","datePublished":"2014-10-08T00:18:00Z"}]}</script>',
+             dt.datetime(2014, 10, 8, 9, 18, tzinfo=briefing.KST)),
+            ('<script>"입력 2001.01.01"</script><span>수정 2026.12.07</span><span>입력</span><time>2014. 10. 8.</time>',
+             dt.date(2014, 10, 8)),
+            ('<script type="application/ld+json">{"dateModified":"2014-10-08"}</script>', None),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body), patch.object(briefing, "article_http", return_value=(200, "", body)):
+                self.assertEqual((self.original, expected), briefing.read_original_publication(self.original, self.cutoff))
+
+    def test_redirected_jtbc_archive_with_recent_rss_date_is_rejected(self):
+        def redirect(link, deadline):
+            return {self.google: (302, self.original, ""), self.original: (200, "", self.old_meta)}[link]
+        with patch.object(briefing, "article_http", side_effect=redirect) as get:
+            self.assertEqual([None], briefing.validate_publication_dates([self.article()], self.cutoff, self.now))
+        self.assertEqual([self.google, self.original], [call.args[0] for call in get.call_args_list])
+        self.assertEqual(get.call_args_list[0].args[1], get.call_args_list[1].args[1])
+
+    def test_google_intermediate_page_resolves_to_original_and_uses_its_date(self):
+        shell = '<div data-n-a-id="exampleToken" data-n-a-ts="1000" data-n-a-sg="signature"></div>'
+        result = json.dumps([["wrb.fr", "Fbv4je", json.dumps(["garturlres", self.original])]])
+        with patch.object(briefing, "article_http", side_effect=[(200, "", shell), (200, "", result), (200, "", self.old_meta)]) as get:
+            self.assertEqual([None], briefing.validate_publication_dates([self.article()], self.cutoff, self.now))
+        self.assertIn("https://news.google.com/", get.call_args_list[1].args[0])
+        self.assertIsInstance(get.call_args_list[1].args[2], bytes)
+
+    def test_redirect_checks_archive_url_even_when_publisher_cannot_be_read(self):
+        with patch.object(briefing, "article_http", return_value=(302, "/2014/article", "")) as get:
+            self.assertEqual([None], briefing.validate_publication_dates([self.article()], self.cutoff, self.now))
+        get.assert_called_once()
+
+    def test_match_to_naver_original_skips_lookup_and_uses_naver_timestamp(self):
+        naver = briefing.replace(self.article(self.original, briefing.NAVER_API), published_at=self.cutoff)
+        rss = self.article(self.original + "?utm_source=rss")
+        with patch.object(briefing, "article_http") as get:
+            updated, same = briefing.validate_publication_dates([rss, naver], self.cutoff, self.now)
+        get.assert_not_called()
+        self.assertEqual(self.cutoff, updated.published_at)
+        self.assertEqual(naver, same)
+
+    def test_original_cutoff_includes_exact_time_and_preserves_unverified_items(self):
+        first = self.article()
+        for value, expected in ((self.cutoff, self.cutoff), (self.cutoff - dt.timedelta(seconds=1), None),
+                                (self.cutoff.date(), first.published_at), (None, first.published_at)):
+            with self.subTest(published=value), patch.object(briefing, "read_original_publication", return_value=(self.original, value)):
+                checked, = briefing.validate_publication_dates([first], self.cutoff, self.now)
+                self.assertEqual(expected, checked.published_at if checked else None)
+        with patch.object(briefing, "article_http", side_effect=TimeoutError):
+            self.assertEqual([first], briefing.validate_publication_dates([first], self.cutoff, self.now))
+
+    def test_private_dns_targets_and_non_http_redirects_are_refused(self):
+        with patch.object(briefing.socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]), \
+                patch.object(briefing.socket, "create_connection") as connect:
+            self.assertEqual((self.original, None), briefing.read_original_publication(self.original, self.cutoff))
+        connect.assert_not_called()
+        with patch.object(briefing, "article_http", return_value=(302, "file:///fixture", "")) as get:
+            self.assertEqual((self.original, None), briefing.read_original_publication(self.original, self.cutoff))
+        get.assert_called_once()
+
+    def test_prepare_publish_scrubs_existing_snapshot_and_keeps_recent_news(self):
+        naver = self.article("https://example.test/recent", briefing.NAVER_API)
+        url_archive = self.article("https://example.test/2014/article", briefing.NAVER_API)
+        snapshot = {"generated_at": self.now.isoformat(), "hours_lookback": 168, "agencies": [briefing.HQ],
+                    "articles": [briefing.serialize_article(article) for article in (self.article(), naver, url_archive)]}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "data.json"
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+            with patch.object(briefing, "read_original_publication", return_value=(self.original, dt.date(2014, 10, 8))) as read:
+                briefing.check_public_files(path, (), redact=True)
+            read.assert_called_once_with(self.google, self.cutoff)
+            prepared = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(snapshot["generated_at"], prepared["generated_at"])
+        self.assertEqual([briefing.serialize_article(naver)], prepared["articles"])
 
 
 class DefenseNewsTests(unittest.TestCase):
